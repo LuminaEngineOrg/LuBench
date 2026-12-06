@@ -19,6 +19,7 @@ import {
   Globe,
   Grid3x3,
   Layers,
+  Link2,
   Magnet,
   Maximize2,
   Minus,
@@ -26,11 +27,14 @@ import {
   Move,
   Paintbrush,
   Pentagon,
+  Play,
   Redo2,
+  RotateCcw,
   RotateCw,
   Save,
   ScanEye,
   Scissors,
+  Square,
   SquareDashed,
   Sun,
   Trash2,
@@ -77,6 +81,8 @@ import { importModelFile } from '../../utils/importers';
 import { deriveNormalAndRoughnessFromCanvas } from '../../utils/proceduralTextures';
 import { ResizableLayout } from '../../components/ResizableLayout';
 import { ModifierStackPanel } from './ModifierStackPanel';
+import { JointRigPanel } from './JointRigPanel';
+import { evaluateRigTransforms } from '../../utils/rigEvaluator';
 
 const PRIMITIVES: { type: PrimitiveType; label: string }[] = [
   { type: 'box', label: 'Cube' },
@@ -260,6 +266,9 @@ export const ModelerWorkspace: React.FC = () => {
     transformSpace,
     showGrid,
     showAxes,
+    showJoints,
+    rigTestMode,
+    rigPlaying,
     selectedVertexKeys,
     selectedEdgeKeys,
     selectedFaceIndices,
@@ -286,6 +295,10 @@ export const ModelerWorkspace: React.FC = () => {
     setTransformSpace,
     toggleGrid,
     toggleAxes,
+    toggleShowJoints,
+    toggleRigTestMode,
+    toggleRigPlaying,
+    resetAllJoints,
     toggleXrayMode,
     toggleIsolateObject,
     setSelectedEdgeKeys,
@@ -321,6 +334,8 @@ export const ModelerWorkspace: React.FC = () => {
     setObjectSegments,
     updateObjectMaterial,
     updateObjectCollider,
+    updateObjectJoint,
+    weldObjectsToActive,
     ensurePaintTextureForObject,
     updateTexture,
     setStatusMessage,
@@ -349,6 +364,7 @@ export const ModelerWorkspace: React.FC = () => {
   const transformControlsRef = useRef<TransformControls | null>(null);
   const gridRef = useRef<THREE.GridHelper | null>(null);
   const axesRef = useRef<THREE.AxesHelper | null>(null);
+  const jointGizmosGroupRef = useRef<THREE.Group | null>(null);
 
   // Edit Mode visual overlays & sub-element pivot
   const highlightMeshRef = useRef<THREE.Mesh | null>(null);
@@ -708,6 +724,11 @@ export const ModelerWorkspace: React.FC = () => {
     scene.add(axes);
     axesRef.current = axes;
 
+    const jointGizmos = new THREE.Group();
+    jointGizmos.name = 'JointGizmosGroup';
+    scene.add(jointGizmos);
+    jointGizmosGroupRef.current = jointGizmos;
+
     // Edit Mode Overlays: Face highlight, Vertices, Selected Vertices, Edges, Selected Edges
     const highlightMat = new THREE.MeshBasicMaterial({
       color: 0xff9f1c,
@@ -801,6 +822,7 @@ export const ModelerWorkspace: React.FC = () => {
         const hiddenBackups: Array<{ mesh: THREE.Mesh; wasVisible: boolean }> = [];
         const gizmoHelper = tControls.getHelper();
         const prevGizmoVis = gizmoHelper.visible;
+        const prevJointsVis = jointGizmos.visible;
 
         try {
           if (opts.position && opts.position.length >= 3) {
@@ -811,6 +833,7 @@ export const ModelerWorkspace: React.FC = () => {
           }
           camera.lookAt(orbit.target);
           gizmoHelper.visible = false;
+          jointGizmos.visible = false;
 
           if (opts.hideObjects && opts.hideObjects.length > 0) {
             const hideSet = new Set(opts.hideObjects);
@@ -833,6 +856,7 @@ export const ModelerWorkspace: React.FC = () => {
         } finally {
           scene.background = prevBg;
           gizmoHelper.visible = prevGizmoVis;
+          jointGizmos.visible = prevJointsVis;
           for (const b of hiddenBackups) b.mesh.visible = b.wasVisible;
           if (opts.position || opts.target) {
             camera.position.copy(prevPos);
@@ -1531,11 +1555,34 @@ export const ModelerWorkspace: React.FC = () => {
 
     const clock = new THREE.Clock();
     let elapsed = 0;
+    let rigSimTime = 0;
     let rafId = 0;
+    const tmpPos = new THREE.Vector3();
+    const tmpQuat = new THREE.Quaternion();
+    const tmpScale = new THREE.Vector3();
+
     const animate = () => {
       rafId = requestAnimationFrame(animate);
       const dt = Math.min(clock.getDelta(), 0.1);
       elapsed += dt;
+
+      const liveState = useStudioStore.getState();
+      if (liveState.rigPlaying) {
+        rigSimTime += dt;
+      }
+
+      // Live evaluation of all Welds, Hinges, Wheels, Sliders, Levers & Springs!
+      const rigResult = evaluateRigTransforms(liveState.objects, rigSimTime, liveState.rigPlaying);
+      for (const [id, mesh] of meshMapRef.current.entries()) {
+        if (tControls.dragging && tControls.object === mesh) continue;
+        const m = rigResult.worldMatrices.get(id);
+        if (m) {
+          m.decompose(tmpPos, tmpQuat, tmpScale);
+          mesh.position.copy(tmpPos);
+          mesh.quaternion.copy(tmpQuat);
+          mesh.scale.copy(tmpScale);
+        }
+      }
 
       if (fly.active) {
         flyForward.set(0, 0, -1).applyQuaternion(camera.quaternion);
@@ -1722,6 +1769,86 @@ export const ModelerWorkspace: React.FC = () => {
       }
     }
   }, [objects, selectedObjectId, isolatedObjectId, textures, shaders, editorMode]);
+
+  // --- Sync 3D Joint Gizmos (Anchors, Rotation/Slide Axes, Parent-Child Weld Connectors) ---
+  useEffect(() => {
+    const group = jointGizmosGroupRef.current;
+    if (!group) return;
+
+    while (group.children.length > 0) {
+      const child = group.children[0];
+      group.remove(child);
+      child.traverse((obj) => {
+        if ('geometry' in obj && obj.geometry && typeof (obj.geometry as THREE.BufferGeometry).dispose === 'function') {
+          (obj.geometry as THREE.BufferGeometry).dispose();
+        }
+        if ('material' in obj && obj.material) {
+          const mat = obj.material as THREE.Material | THREE.Material[];
+          if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
+          else mat.dispose();
+        }
+      });
+    }
+
+    group.visible = showJoints;
+    if (!showJoints) return;
+
+    const rig = evaluateRigTransforms(objects, 0, false);
+
+    for (const obj of objects) {
+      const j = obj.joint;
+      if (!j || j.type === 'none' || !obj.visible) continue;
+      if (isolatedObjectId && isolatedObjectId !== obj.id) continue;
+
+      const anchor = rig.effectiveAnchors.get(obj.id) ?? new THREE.Vector3(j.anchor.x, j.anchor.y, j.anchor.z);
+      const isSelected = obj.id === selectedObjectId;
+
+      const color =
+        j.type === 'weld'
+          ? 0x94a3b8
+          : j.type === 'wheel'
+            ? 0x38e8ff
+            : j.type === 'hinge' || j.type === 'lever'
+              ? 0x3ddc97
+              : 0xf5b942;
+
+      if (j.type !== 'weld') {
+        const sphere = new THREE.Mesh(
+          new THREE.SphereGeometry(isSelected ? 0.055 : 0.036, 12, 8),
+          new THREE.MeshBasicMaterial({ color, depthTest: false })
+        );
+        sphere.position.copy(anchor);
+        sphere.renderOrder = 22;
+        group.add(sphere);
+
+        const axisDir = new THREE.Vector3(j.axis.x, j.axis.y, j.axis.z);
+        if (axisDir.lengthSq() > 1e-6) {
+          axisDir.normalize();
+          const arrow = new THREE.ArrowHelper(axisDir, anchor, isSelected ? 0.42 : 0.28, color, 0.09, 0.055);
+          arrow.renderOrder = 22;
+          group.add(arrow);
+        }
+      } else if (j.parentId) {
+        // Subtle weld tether indicator only when child or parent is selected
+        if (isSelected || j.parentId === selectedObjectId) {
+          const parentAnchor =
+            rig.effectiveAnchors.get(j.parentId) ??
+            new THREE.Vector3(
+              objects.find((o) => o.id === j.parentId)?.position.x ?? 0,
+              objects.find((o) => o.id === j.parentId)?.position.y ?? 0,
+              objects.find((o) => o.id === j.parentId)?.position.z ?? 0
+            );
+          const lineGeo = new THREE.BufferGeometry().setFromPoints([anchor, parentAnchor]);
+          const line = new THREE.Line(
+            lineGeo,
+            new THREE.LineBasicMaterial({ color: 0x38e8ff, transparent: true, opacity: 0.75, depthTest: false })
+          );
+          line.renderOrder = 21;
+          group.add(line);
+        }
+      }
+    }
+  }, [objects, showJoints, selectedObjectId, isolatedObjectId]);
 
   // --- Sync X-Ray Depth Test on Edit Overlays ---
   useEffect(() => {
@@ -1989,6 +2116,11 @@ export const ModelerWorkspace: React.FC = () => {
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {isIsolated && <strong style={{ marginRight: 4 }}>[ISO]</strong>}
                   {obj.name}
+                  {obj.joint && obj.joint.type !== 'none' && (
+                    <span style={{ color: 'var(--accent-green)', fontSize: 10, marginLeft: 5 }}>
+                      [{obj.joint.type === 'weld' ? 'W' : obj.joint.type === 'wheel' ? 'Wh' : obj.joint.type.slice(0, 1).toUpperCase()}]
+                    </span>
+                  )}
                   {obj.modifiers.length > 0 && (
                     <span style={{ color: 'var(--text-muted)', fontSize: 10, marginLeft: 5 }}>
                       [{obj.modifiers.length}m]
@@ -2046,10 +2178,18 @@ export const ModelerWorkspace: React.FC = () => {
           <button
             className="btn sm primary"
             disabled={selectedObjectIds.length < 2}
-            onClick={() => joinObjects(selectedObjectIds, false)}
-            title="Join selected objects into 1 editable mesh (Ctrl+J)"
+            onClick={() => weldObjectsToActive(selectedObjectIds)}
+            title="Weld selected parts rigidly to active parent (keeps them separate & attached)"
           >
-            <Combine size={12} /> Join ({selectedObjectIds.length})
+            <Link2 size={12} /> Weld ({selectedObjectIds.length})
+          </button>
+          <button
+            className="btn sm"
+            disabled={selectedObjectIds.length < 2}
+            onClick={() => joinObjects(selectedObjectIds, false)}
+            title="Join selected objects into 1 single editable mesh (Ctrl+J)"
+          >
+            <Combine size={12} /> Join
           </button>
           <button
             className="btn sm"
@@ -2076,6 +2216,13 @@ export const ModelerWorkspace: React.FC = () => {
             title="Save selected object to Custom Primitives library"
           >
             <Save size={12} /> Save Prim
+          </button>
+          <button
+            className={`btn sm ${rigTestMode ? 'primary' : ''}`}
+            onClick={toggleRigTestMode}
+            title="Open Live Rig / Mechanics Test Controls"
+          >
+            <Play size={12} /> Test Rig
           </button>
         </div>
       </div>
@@ -2285,6 +2432,22 @@ export const ModelerWorkspace: React.FC = () => {
           >
             <Focus size={13} /> {isolatedObjectId ? 'Exit Iso' : 'Isolate'}
           </button>
+
+          <button
+            className={`btn sm ${rigTestMode ? 'primary' : ''}`}
+            onClick={toggleRigTestMode}
+            title="Test Hinges, Doors, Hood, Steering & Wheels live"
+          >
+            <Play size={13} /> {rigTestMode ? 'Rig ON' : 'Test Rig'}
+          </button>
+
+          <button
+            className={`btn sm ${showJoints ? 'active' : ''}`}
+            onClick={toggleShowJoints}
+            title="Show/Hide 3D Joint Pivots & Axes"
+          >
+            <Link2 size={13} />
+          </button>
         </div>
 
         {/* Transform / Snapping / Lighting */}
@@ -2426,6 +2589,77 @@ export const ModelerWorkspace: React.FC = () => {
 
       {/* Drag & Drop 3D File Overlay */}
       {dragOver && <div className="drop-overlay">Drop .GLB / .GLTF / .OBJ / .FBX to import into scene</div>}
+
+      {/* Floating Live Rig / Mechanics Test Deck */}
+      {rigTestMode && (
+        <div className="rig-deck">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <strong style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
+              <Link2 size={13} /> Live Mechanics Test
+            </strong>
+            <div style={{ display: 'flex', gap: 4 }}>
+              <button
+                className={`btn sm ${rigPlaying ? 'danger' : 'primary'}`}
+                onClick={toggleRigPlaying}
+                title="Play/Stop Wheel Spin & Springs"
+              >
+                {rigPlaying ? <Square size={11} /> : <Play size={11} />}
+                {rigPlaying ? 'Stop' : 'Drive'}
+              </button>
+              <button className="btn sm" onClick={resetAllJoints} title="Reset All Joints">
+                <RotateCcw size={11} />
+              </button>
+            </div>
+          </div>
+
+          {objects.filter((o) => o.joint && o.joint.type !== 'none' && o.joint.type !== 'weld' && !o.joint.linkedSourceId).length === 0 ? (
+            <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              No controllable joints yet. Select an object and set a Hinge, Wheel, Lever, Slider, or Spring in the Inspector.
+            </div>
+          ) : (
+            objects
+              .filter(
+                (o) =>
+                  o.joint &&
+                  o.joint.type !== 'none' &&
+                  o.joint.type !== 'weld' &&
+                  !o.joint.linkedSourceId
+              )
+              .map((o) => {
+                const j = o.joint;
+                const isWheel = j.type === 'wheel';
+                const val = isWheel ? j.steerAngle : j.currentValue;
+                const unit = j.type === 'slider' || j.type === 'spring' ? 'm' : '°';
+                return (
+                  <div key={o.id} style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                    <div className="field-row">
+                      <label style={{ fontSize: 11, color: 'var(--text-main)' }}>
+                        {o.name}{' '}
+                        <span style={{ color: 'var(--text-muted)' }}>({j.type})</span>
+                      </label>
+                      <span style={{ fontSize: 11, color: 'var(--accent-active-text)' }}>
+                        {val.toFixed(unit === 'm' ? 2 : 0)}
+                        {unit}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      style={{ width: '100%' }}
+                      min={Math.min(j.minLimit, j.maxLimit)}
+                      max={Math.max(j.minLimit, j.maxLimit)}
+                      step={unit === 'm' ? 0.01 : 1}
+                      value={val}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        updateObjectJoint(o.id, isWheel ? { steerAngle: v } : { currentValue: v });
+                      }}
+                    />
+                  </div>
+                );
+              })
+          )}
+        </div>
+      )}
 
       {/* Bottom HUD Stats */}
       {selectedObj && selectedEvaluatedStats && (
@@ -2688,6 +2922,9 @@ export const ModelerWorkspace: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* MECHANICAL JOINTS, WELDS & RIGGING */}
+      <JointRigPanel object={selectedObj} />
 
       {/* NON-DESTRUCTIVE MODIFIER STACK */}
       <ModifierStackPanel object={selectedObj} />

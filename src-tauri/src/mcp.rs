@@ -180,6 +180,30 @@ fn mcp_tools_list() -> serde_json::Value {
                 },
                 "required": ["savePath"]
             }
+        },
+        {
+            "name": "set_joint",
+            "description": "Attaches a mechanical joint (weld, hinge, wheel, slider, lever, spring) to an object by name, optionally parented to parentName and linked to linkedSourceName.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "objectName": { "type": "string" },
+                    "parentName": { "type": "string" },
+                    "type": { "type": "string", "enum": ["none", "weld", "hinge", "wheel", "slider", "lever", "spring"] },
+                    "anchor": { "type": "object" },
+                    "axis": { "type": "object" },
+                    "steerAxis": { "type": "object" },
+                    "minLimit": { "type": "number" },
+                    "maxLimit": { "type": "number" },
+                    "currentValue": { "type": "number" },
+                    "spinSpeed": { "type": "number" },
+                    "steerAngle": { "type": "number" },
+                    "stiffness": { "type": "number" },
+                    "linkedSourceName": { "type": "string" },
+                    "linkRatio": { "type": "number" }
+                },
+                "required": ["objectName", "type"]
+            }
         }
     ])
 }
@@ -376,7 +400,8 @@ fn handle_client(stream: TcpStream, state: &McpState, app: &AppHandle) {
                 | "join_selected_objects"
                 | "save_project"
                 | "open_workspace"
-                | "set_camera" => {
+                | "set_camera"
+                | "set_joint" => {
                     let _ = app.emit(
                         "mcp-command",
                         serde_json::json!({ "tool": tool_name, "arguments": args }),

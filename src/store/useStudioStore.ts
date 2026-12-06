@@ -18,6 +18,7 @@ import {
   type ModifierType,
 } from '../utils/modifiers';
 import { evaluateBooleanCSG } from '../utils/csg';
+import { DEFAULT_JOINT, wouldCreateJointCycle } from '../utils/rigEvaluator';
 import type { ImportedMeshEntry } from '../utils/importers';
 
 export type StudioTab = 'modeler' | 'textures' | 'shaders' | 'assets';
@@ -28,7 +29,24 @@ export type PrimitiveType = 'box' | 'sphere' | 'cylinder' | 'cone' | 'torus' | '
 export type TransformMode = 'translate' | 'rotate' | 'scale';
 export type TransformSpace = 'world' | 'local';
 export type ColliderType = 'none' | 'box' | 'sphere';
+export type JointType = 'none' | 'weld' | 'hinge' | 'wheel' | 'slider' | 'lever' | 'spring';
 export type LightingPresetId = 'studio' | 'daylight' | 'sunset' | 'cyber' | 'noir' | 'flat';
+
+export interface ObjectJoint {
+  type: JointType;
+  parentId: string | null;
+  anchor: Vec3Tuple;
+  axis: Vec3Tuple;
+  steerAxis?: Vec3Tuple;
+  minLimit: number;
+  maxLimit: number;
+  currentValue: number;
+  spinSpeed: number;
+  steerAngle: number;
+  stiffness: number;
+  linkedSourceId: string | null;
+  linkRatio: number;
+}
 
 export interface Vec3Tuple {
   x: number;
@@ -67,6 +85,7 @@ export interface SceneObject {
   scale: Vec3Tuple;
   material: ObjectMaterial;
   collider: ObjectCollider;
+  joint: ObjectJoint;
 }
 
 export interface CustomPrimitiveAsset {
@@ -171,6 +190,9 @@ interface StudioState {
   transformSpace: TransformSpace;
   showGrid: boolean;
   showAxes: boolean;
+  showJoints: boolean;
+  rigTestMode: boolean;
+  rigPlaying: boolean;
   statusMessage: string;
 
   // Edit mode sub-element selections
@@ -239,6 +261,10 @@ interface StudioState {
   setTransformSpace: (space: TransformSpace) => void;
   toggleGrid: () => void;
   toggleAxes: () => void;
+  toggleShowJoints: () => void;
+  toggleRigTestMode: () => void;
+  toggleRigPlaying: () => void;
+  resetAllJoints: () => void;
   setStatusMessage: (msg: string) => void;
 
   setSelectedVertexKeys: (keys: string[]) => void;
@@ -292,6 +318,8 @@ interface StudioState {
   setObjectSegments: (id: string, segments: number) => void;
   updateObjectMaterial: (id: string, patch: Partial<ObjectMaterial>) => void;
   updateObjectCollider: (id: string, patch: Partial<ObjectCollider>) => void;
+  updateObjectJoint: (id: string, patch: Partial<ObjectJoint>) => void;
+  weldObjectsToActive: (ids: string[]) => void;
 
   // Custom Primitives Library (load / save / unload / spawn)
   saveObjectAsPrimitive: (objectId: string, customName?: string) => CustomPrimitiveAsset | null;
@@ -409,6 +437,14 @@ function cloneObjectsSnapshot(objects: SceneObject[]): SceneObject[] {
     scale: { ...o.scale },
     material: { ...o.material },
     collider: { ...o.collider },
+    joint: o.joint
+      ? {
+          ...o.joint,
+          anchor: { ...o.joint.anchor },
+          axis: { ...o.joint.axis },
+          steerAxis: o.joint.steerAxis ? { ...o.joint.steerAxis } : { x: 0, y: 1, z: 0 },
+        }
+      : { ...DEFAULT_JOINT },
     modifiers: o.modifiers.map((m) => ({ ...m })),
     customMesh: o.customMesh
       ? { positions: [...o.customMesh.positions], uvs: [...o.customMesh.uvs] }
@@ -501,6 +537,7 @@ const initialObjects: SceneObject[] = [
       shaderId: null,
     },
     collider: { type: 'box', bodyType: 'dynamic' },
+    joint: { ...DEFAULT_JOINT },
   },
   {
     id: 'obj_2',
@@ -526,6 +563,7 @@ const initialObjects: SceneObject[] = [
       shaderId: 'shd_1',
     },
     collider: { type: 'sphere', bodyType: 'dynamic' },
+    joint: { ...DEFAULT_JOINT },
   },
   {
     id: 'obj_3',
@@ -551,6 +589,7 @@ const initialObjects: SceneObject[] = [
       shaderId: null,
     },
     collider: { type: 'box', bodyType: 'static' },
+    joint: { ...DEFAULT_JOINT },
   },
 ];
 
@@ -586,7 +625,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   transformSpace: 'world',
   showGrid: true,
   showAxes: true,
-  statusMessage: 'Ready — LuBench v0.2.1 (Occlusion picking, Settings, MCP, Primitives, Join/Isolate)',
+  showJoints: true,
+  rigTestMode: false,
+  rigPlaying: false,
+  statusMessage: 'Ready — LuBench v0.2.3 (Joints, Welds, Hinges, Wheels, Levers & Live Rig Test)',
 
   selectedVertexKeys: [],
   selectedEdgeKeys: [],
@@ -643,6 +685,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         shaderId: null,
       },
       collider: { type: 'box', bodyType: 'dynamic' },
+      joint: { ...DEFAULT_JOINT },
     };
     const nextName = name?.trim() || `NewObject_${get().savedProjects.length + 1}`;
     set({
@@ -772,6 +815,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         type: input.collider?.type ?? 'box',
         bodyType: input.collider?.bodyType ?? 'dynamic',
       },
+      joint: { ...DEFAULT_JOINT },
     };
 
     set((s) => {
@@ -861,6 +905,25 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set({ transformSpace, statusMessage: `Transform Space: ${transformSpace.toUpperCase()}` }),
   toggleGrid: () => set((s) => ({ showGrid: !s.showGrid })),
   toggleAxes: () => set((s) => ({ showAxes: !s.showAxes })),
+  toggleShowJoints: () => set((s) => ({ showJoints: !s.showJoints })),
+  toggleRigTestMode: () =>
+    set((s) => ({
+      rigTestMode: !s.rigTestMode,
+      rigPlaying: !s.rigTestMode ? s.rigPlaying : false,
+      statusMessage: !s.rigTestMode
+        ? 'Rig Test Mode ON: test doors, hood, trunk, steering, wheels & levers live'
+        : 'Rig Test Mode OFF',
+    })),
+  toggleRigPlaying: () => set((s) => ({ rigPlaying: !s.rigPlaying, rigTestMode: true })),
+  resetAllJoints: () =>
+    set((s) => ({
+      rigPlaying: false,
+      objects: s.objects.map((o) => ({
+        ...o,
+        joint: { ...o.joint, currentValue: 0, steerAngle: 0 },
+      })),
+      statusMessage: 'Reset all joints & hinges to rest pose',
+    })),
   setStatusMessage: (statusMessage) => set({ statusMessage }),
 
   setSelectedVertexKeys: (selectedVertexKeys) => set({ selectedVertexKeys }),
@@ -1034,6 +1097,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         type: primitive === 'sphere' ? 'sphere' : 'box',
         bodyType: 'dynamic',
       },
+      joint: { ...DEFAULT_JOINT },
     };
     set((s) => ({
       objects: [...s.objects, newObj],
@@ -1074,6 +1138,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         shaderId: null,
       },
       collider: { type: 'box', bodyType: 'dynamic' },
+      joint: { ...DEFAULT_JOINT },
     }));
 
     const totalTris = entries.reduce((acc, e) => acc + Math.floor(e.mesh.positions.length / 9), 0);
@@ -1103,6 +1168,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       scale: { ...src.scale },
       material: { ...src.material },
       collider: { ...src.collider },
+      joint: { ...DEFAULT_JOINT },
       modifiers: src.modifiers.map((m) => ({ ...m, id: nextId('mod') })),
       customMesh: src.customMesh
         ? { positions: [...src.customMesh.positions], uvs: [...src.customMesh.uvs] }
@@ -1281,6 +1347,65 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       ),
     })),
 
+  updateObjectJoint: (id, patch) =>
+    set((s) => {
+      if (
+        patch.parentId !== undefined &&
+        wouldCreateJointCycle(s.objects, id, patch.parentId)
+      ) {
+        return { statusMessage: 'Cannot create circular parent-child joint loop' };
+      }
+      return {
+        objects: s.objects.map((o) =>
+          o.id === id
+            ? {
+                ...o,
+                joint: {
+                  ...(o.joint ?? DEFAULT_JOINT),
+                  ...patch,
+                  anchor: patch.anchor ? { ...patch.anchor } : { ...(o.joint?.anchor ?? DEFAULT_JOINT.anchor) },
+                  axis: patch.axis ? { ...patch.axis } : { ...(o.joint?.axis ?? DEFAULT_JOINT.axis) },
+                  steerAxis: patch.steerAxis
+                    ? { ...patch.steerAxis }
+                    : { ...(o.joint?.steerAxis ?? { x: 0, y: 1, z: 0 }) },
+                },
+              }
+            : o
+        ),
+      };
+    }),
+
+  weldObjectsToActive: (ids) => {
+    const st = get();
+    const unique = Array.from(new Set(ids)).filter((x) => st.objects.some((o) => o.id === x));
+    if (unique.length < 2) {
+      set({ statusMessage: 'Select 2+ objects (Ctrl+Click) to weld children to the active parent' });
+      return;
+    }
+    const parentId = unique.includes(st.selectedObjectId ?? '')
+      ? (st.selectedObjectId as string)
+      : unique[0];
+    const parentObj = st.objects.find((o) => o.id === parentId)!;
+    const childIds = unique.filter((x) => x !== parentId);
+
+    get().pushUndoSnapshot(`Weld to ${parentObj.name}`);
+    set((s) => ({
+      objects: s.objects.map((o) => {
+        if (!childIds.includes(o.id)) return o;
+        if (wouldCreateJointCycle(s.objects, o.id, parentId)) return o;
+        return {
+          ...o,
+          joint: {
+            ...(o.joint ?? DEFAULT_JOINT),
+            type: 'weld',
+            parentId,
+          },
+        };
+      }),
+      statusMessage: `Welded ${childIds.length} part(s) rigidly to "${parentObj.name}"`,
+    }));
+  },
+
   // --- Custom Primitives Library ---
   saveObjectAsPrimitive: (objectId, customName) => {
     const st = get();
@@ -1346,6 +1471,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       scale: { ...asset.scale },
       material: { ...asset.material },
       collider: { ...asset.collider },
+      joint: { ...DEFAULT_JOINT },
     };
     set((s) => ({
       objects: [...s.objects, newObj],
@@ -1382,6 +1508,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const loadedObjects: SceneObject[] = parsed.objects.map((o: SceneObject) => ({
       ...o,
       modifiers: Array.isArray(o.modifiers) ? o.modifiers : [],
+      joint: o.joint ? { ...DEFAULT_JOINT, ...o.joint } : { ...DEFAULT_JOINT },
     }));
     const loadedTextures: TextureAsset[] = Array.isArray(parsed.textures)
       ? parsed.textures

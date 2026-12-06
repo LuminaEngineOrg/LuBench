@@ -783,3 +783,23 @@ input[type='checkbox'] {
 .save-card:hover {
   border-color: var(--accent);
 }
+
+/* Floating Live Rig / Mechanics Control Deck */
+.rig-deck {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  width: 270px;
+  max-height: 55%;
+  overflow-y: auto;
+  z-index: 18;
+  background: var(--bg-toolbar);
+  backdrop-filter: blur(10px);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 10px 12px;
+  box-shadow: var(--shadow-float);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}

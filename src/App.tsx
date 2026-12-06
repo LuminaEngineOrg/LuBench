@@ -15,7 +15,9 @@ import {
 import {
   useStudioStore,
   type CustomMeshCreateInput,
+  type JointType,
   type LightingPresetId,
+  type ObjectJoint,
   type PrimitiveType,
   type StudioTab,
 } from './store/useStudioStore';
@@ -165,6 +167,44 @@ export const App: React.FC = () => {
         }
       } else if (tool === 'open_workspace') {
         st.setShowMainMenu(Boolean(args.showMenu));
+      } else if (tool === 'set_joint' && typeof args.objectName === 'string') {
+        const curObjects = useStudioStore.getState().objects;
+        const targetObj = curObjects.find((o) => o.name === args.objectName);
+        if (targetObj) {
+          const parentObj =
+            typeof args.parentName === 'string'
+              ? curObjects.find((o) => o.name === args.parentName)
+              : null;
+          const linkedObj =
+            typeof args.linkedSourceName === 'string'
+              ? curObjects.find((o) => o.name === args.linkedSourceName)
+              : null;
+          const patch: Partial<ObjectJoint> = {
+            type: (args.type as JointType) ?? 'weld',
+          };
+          if (args.parentName !== undefined) patch.parentId = parentObj?.id ?? null;
+          if (args.linkedSourceName !== undefined) patch.linkedSourceId = linkedObj?.id ?? null;
+          if (args.anchor && typeof args.anchor === 'object') {
+            const a = args.anchor as { x?: number; y?: number; z?: number };
+            patch.anchor = { x: a.x ?? 0, y: a.y ?? 0, z: a.z ?? 0 };
+          }
+          if (args.axis && typeof args.axis === 'object') {
+            const ax = args.axis as { x?: number; y?: number; z?: number };
+            patch.axis = { x: ax.x ?? 0, y: ax.y ?? 1, z: ax.z ?? 0 };
+          }
+          if (args.steerAxis && typeof args.steerAxis === 'object') {
+            const sa = args.steerAxis as { x?: number; y?: number; z?: number };
+            patch.steerAxis = { x: sa.x ?? 0, y: sa.y ?? 1, z: sa.z ?? 0 };
+          }
+          if (typeof args.minLimit === 'number') patch.minLimit = args.minLimit;
+          if (typeof args.maxLimit === 'number') patch.maxLimit = args.maxLimit;
+          if (typeof args.currentValue === 'number') patch.currentValue = args.currentValue;
+          if (typeof args.spinSpeed === 'number') patch.spinSpeed = args.spinSpeed;
+          if (typeof args.steerAngle === 'number') patch.steerAngle = args.steerAngle;
+          if (typeof args.stiffness === 'number') patch.stiffness = args.stiffness;
+          if (typeof args.linkRatio === 'number') patch.linkRatio = args.linkRatio;
+          useStudioStore.getState().updateObjectJoint(targetObj.id, patch);
+        }
       } else if (tool === 'set_camera') {
         const ctrl = (window as unknown as Record<string, unknown>).__lubenchViewport as
           | {
@@ -333,7 +373,7 @@ export const App: React.FC = () => {
             <Settings size={13} />
             {mcpRunning && <span className="status-dot on" />}
           </button>
-          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>v0.2.2</span>
+          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>v0.2.3</span>
         </div>
       </header>
 
