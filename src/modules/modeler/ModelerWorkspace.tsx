@@ -6,13 +6,19 @@ import {
   ArrowDownToLine,
   ArrowUpFromLine,
   Box,
+  BoxSelect,
   Compass,
   Copy,
+  Dot,
   Eye,
   EyeOff,
+  GitMerge,
+  Globe,
   Grid3x3,
   Layers,
+  Magnet,
   Maximize2,
+  Minus,
   MousePointer,
   Move,
   Paintbrush,
@@ -24,6 +30,7 @@ import {
   Sun,
   Trash2,
   Undo2,
+  Upload,
 } from 'lucide-react';
 import {
   useStudioStore,
@@ -35,22 +42,35 @@ import {
 } from '../../store/useStudioStore';
 import { buildGeometryForObject } from '../../utils/exporters';
 import {
+  bevelFaces,
+  collectSelectedVertexKeys,
   createEditableMeshFromPrimitive,
   deleteFaces,
+  deleteVertices,
+  extractUniqueEdges,
+  extractUniqueVertices,
   extrudeFaces,
   getCoplanarFaceGroup,
+  getEdgeLoop,
   getMeshStats,
   getSelectedFaceUVTriangles,
+  getSelectionCentroid,
   insetFaces,
+  loopCutAtEdge,
+  mergeVerticesAtCenter,
   punchHoleInFaces,
   scaleFaces,
   simplifyMesh,
   sliceMeshByPlane,
   subdivideMesh,
+  translateVertices,
   type EditableMeshData,
 } from '../../utils/meshEditor';
+import { evaluateModifierStack } from '../../utils/modifiers';
+import { importModelFile } from '../../utils/importers';
 import { deriveNormalAndRoughnessFromCanvas } from '../../utils/proceduralTextures';
 import { ResizableLayout } from '../../components/ResizableLayout';
+import { ModifierStackPanel } from './ModifierStackPanel';
 
 const PRIMITIVES: { type: PrimitiveType; label: string }[] = [
   { type: 'box', label: 'Cube' },
@@ -195,6 +215,22 @@ function createMaterialForObject(
   return new THREE.MeshStandardMaterial(params);
 }
 
+function pointToSegmentDist2D(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-6) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
 export const ModelerWorkspace: React.FC = () => {
   const {
     theme,
@@ -203,11 +239,20 @@ export const ModelerWorkspace: React.FC = () => {
     redoStack,
     selectedObjectId,
     editorMode,
+    editSubMode,
     transformMode,
+    transformSpace,
     showGrid,
     showAxes,
+    selectedVertexKeys,
+    selectedEdgeKeys,
     selectedFaceIndices,
     selectCoplanarFaces,
+    boxSelectActive,
+    gridSnapEnabled,
+    gridSnapStep,
+    angleSnapDegrees,
+    vertexSnapEnabled,
     paintColor,
     paintSize,
     paintOpacity,
@@ -220,11 +265,19 @@ export const ModelerWorkspace: React.FC = () => {
     textures,
     shaders,
     setEditorMode,
+    setEditSubMode,
     setTransformMode,
+    setTransformSpace,
     toggleGrid,
     toggleAxes,
+    setSelectedEdgeKeys,
     setSelectedFaceIndices,
     setSelectCoplanarFaces,
+    setBoxSelectActive,
+    setGridSnapEnabled,
+    setGridSnapStep,
+    setAngleSnapDegrees,
+    setVertexSnapEnabled,
     setPaintColor,
     setPaintSize,
     setPaintOpacity,
@@ -238,6 +291,7 @@ export const ModelerWorkspace: React.FC = () => {
     redo,
     selectObject,
     addObject,
+    importMeshes,
     duplicateObject,
     removeObject,
     updateObject,
@@ -250,14 +304,22 @@ export const ModelerWorkspace: React.FC = () => {
     setStatusMessage,
   } = useStudioStore();
 
-  // Local modeling tool controls
   const [extrudeDepth, setExtrudeDepth] = useState(0.35);
   const [insetRatio, setInsetRatio] = useState(0.28);
   const [sliceAxis, setSliceAxis] = useState<'x' | 'y' | 'z'>('y');
   const [sliceOffset, setSliceOffset] = useState(0);
+  const [dragOver, setDragOver] = useState(false);
+  const [marqueeRect, setMarqueeRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
 
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
+  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const orbitRef = useRef<OrbitControls | null>(null);
   const meshMapRef = useRef<Map<string, THREE.Mesh>>(new Map());
@@ -265,14 +327,31 @@ export const ModelerWorkspace: React.FC = () => {
   const transformControlsRef = useRef<TransformControls | null>(null);
   const gridRef = useRef<THREE.GridHelper | null>(null);
   const axesRef = useRef<THREE.AxesHelper | null>(null);
+
+  // Edit Mode visual overlays & sub-element pivot
   const highlightMeshRef = useRef<THREE.Mesh | null>(null);
+  const allVerticesPointsRef = useRef<THREE.Points | null>(null);
+  const selVerticesPointsRef = useRef<THREE.Points | null>(null);
+  const allEdgesLinesRef = useRef<THREE.LineSegments | null>(null);
+  const selEdgesLinesRef = useRef<THREE.LineSegments | null>(null);
+  const subPivotRef = useRef<THREE.Object3D | null>(null);
+
+  // Sub-element drag session
+  const subDragRef = useRef<{
+    active: boolean;
+    objectId: string;
+    baseMesh: EditableMeshData;
+    vertexKeys: Set<string>;
+    startWorldPos: THREE.Vector3;
+    invObjectMatrix: THREE.Matrix4;
+  } | null>(null);
 
   // Lights refs
   const hemiLightRef = useRef<THREE.HemisphereLight | null>(null);
   const keyLightRef = useRef<THREE.DirectionalLight | null>(null);
   const rimLightRef = useRef<THREE.DirectionalLight | null>(null);
 
-  // Live 3D paint session ref (keeps smooth 60fps canvas updates while dragging)
+  // Live 3D paint session ref
   const paintSessionRef = useRef<{
     active: boolean;
     textureId: string;
@@ -284,25 +363,44 @@ export const ModelerWorkspace: React.FC = () => {
 
   const selectedObj = objects.find((o) => o.id === selectedObjectId) ?? null;
 
-  const getActiveEditableMesh = (obj: SceneObject): EditableMeshData =>
+  const getBaseEditableMesh = (obj: SceneObject): EditableMeshData =>
     obj.customMesh ?? createEditableMeshFromPrimitive(obj.primitive, obj.segments);
 
-  const selectedMeshStats = selectedObj ? getMeshStats(getActiveEditableMesh(selectedObj)) : null;
+  const selectedEvaluatedStats = selectedObj
+    ? getMeshStats(evaluateModifierStack(selectedObj, objects))
+    : null;
+
+  // --- Model Importer ---
+  const handleModelFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    for (const file of Array.from(files)) {
+      try {
+        setStatusMessage(`Importing ${file.name}...`);
+        const entries = await importModelFile(file);
+        if (entries.length === 0) {
+          setStatusMessage(`No meshes found in ${file.name}`);
+        } else {
+          importMeshes(entries, file.name);
+        }
+      } catch (err) {
+        setStatusMessage(`Import failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  };
 
   // --- Mesh Edit Operations ---
   const handleExtrude = (sign: 1 | -1) => {
     if (!selectedObj || selectedFaceIndices.length === 0) {
-      setStatusMessage('Select at least one face in Edit Mode first');
+      setStatusMessage('Select at least one face in Face mode first');
       return;
     }
-    const base = getActiveEditableMesh(selectedObj);
+    const base = getBaseEditableMesh(selectedObj);
     const { mesh, newSelection } = extrudeFaces(base, selectedFaceIndices, extrudeDepth * sign);
-    updateObjectMesh(
-      selectedObj.id,
-      mesh,
-      newSelection,
-      `${sign > 0 ? 'Extruded' : 'Indented'} ${selectedFaceIndices.length} tris by ${extrudeDepth.toFixed(2)}`
-    );
+    updateObjectMesh(selectedObj.id, mesh, {
+      faceIndices: newSelection,
+      historyLabel: sign > 0 ? 'Extrude face' : 'Indent face',
+      message: `${sign > 0 ? 'Extruded' : 'Indented'} ${selectedFaceIndices.length} tris by ${extrudeDepth.toFixed(2)}`,
+    });
   };
 
   const handleInset = () => {
@@ -310,77 +408,188 @@ export const ModelerWorkspace: React.FC = () => {
       setStatusMessage('Select at least one face first');
       return;
     }
-    const base = getActiveEditableMesh(selectedObj);
+    const base = getBaseEditableMesh(selectedObj);
     const { mesh, newSelection } = insetFaces(base, selectedFaceIndices, insetRatio);
-    updateObjectMesh(selectedObj.id, mesh, newSelection, `Inset face (${Math.round(insetRatio * 100)}%)`);
+    updateObjectMesh(selectedObj.id, mesh, {
+      faceIndices: newSelection,
+      historyLabel: 'Inset face',
+      message: `Inset face (${Math.round(insetRatio * 100)}%)`,
+    });
+  };
+
+  const handleBevel = () => {
+    if (!selectedObj || selectedFaceIndices.length === 0) {
+      setStatusMessage('Select face(s) to bevel');
+      return;
+    }
+    const base = getBaseEditableMesh(selectedObj);
+    const { mesh, newSelection } = bevelFaces(base, selectedFaceIndices, insetRatio, extrudeDepth * 0.45);
+    updateObjectMesh(selectedObj.id, mesh, {
+      faceIndices: newSelection,
+      historyLabel: 'Bevel face',
+      message: `Beveled ${selectedFaceIndices.length} tris`,
+    });
   };
 
   const handlePunchHole = () => {
     if (!selectedObj || selectedFaceIndices.length === 0) {
-      setStatusMessage('Select at least one face to punch a hole');
+      setStatusMessage('Select face(s) to punch a hole');
       return;
     }
-    const base = getActiveEditableMesh(selectedObj);
+    const base = getBaseEditableMesh(selectedObj);
     const mesh = punchHoleInFaces(base, selectedFaceIndices, insetRatio);
-    updateObjectMesh(selectedObj.id, mesh, [], 'Punched framed hole in selected face');
+    updateObjectMesh(selectedObj.id, mesh, {
+      faceIndices: [],
+      historyLabel: 'Punch hole',
+      message: 'Punched framed hole in selected face',
+    });
   };
 
-  const handleDeleteFaces = () => {
-    if (!selectedObj || selectedFaceIndices.length === 0) {
-      setStatusMessage('Select at least one face to delete');
+  const handleDeleteSelection = () => {
+    if (!selectedObj) return;
+    const base = getBaseEditableMesh(selectedObj);
+    if (editSubMode === 'face' && selectedFaceIndices.length > 0) {
+      const mesh = deleteFaces(base, selectedFaceIndices);
+      updateObjectMesh(selectedObj.id, mesh, {
+        faceIndices: [],
+        historyLabel: 'Delete faces',
+        message: `Deleted ${selectedFaceIndices.length} triangle(s)`,
+      });
       return;
     }
-    const base = getActiveEditableMesh(selectedObj);
-    const mesh = deleteFaces(base, selectedFaceIndices);
-    updateObjectMesh(selectedObj.id, mesh, [], `Deleted ${selectedFaceIndices.length} triangle(s)`);
+    const vKeys = collectSelectedVertexKeys(
+      base,
+      editSubMode,
+      selectedVertexKeys,
+      selectedEdgeKeys,
+      selectedFaceIndices
+    );
+    if (vKeys.size === 0) {
+      setStatusMessage('Select vertices, edges, or faces to delete');
+      return;
+    }
+    const mesh = deleteVertices(base, vKeys);
+    updateObjectMesh(selectedObj.id, mesh, {
+      vertexKeys: [],
+      edgeKeys: [],
+      faceIndices: [],
+      historyLabel: 'Delete vertices',
+      message: `Deleted geometry touching ${vKeys.size} vertex(es)`,
+    });
+  };
+
+  const handleMergeVertices = () => {
+    if (!selectedObj) return;
+    const base = getBaseEditableMesh(selectedObj);
+    const vKeys = collectSelectedVertexKeys(
+      base,
+      editSubMode,
+      selectedVertexKeys,
+      selectedEdgeKeys,
+      selectedFaceIndices
+    );
+    if (vKeys.size < 2) {
+      setStatusMessage('Select at least 2 vertices (or an edge/face) to merge');
+      return;
+    }
+    const mesh = mergeVerticesAtCenter(base, vKeys);
+    updateObjectMesh(selectedObj.id, mesh, {
+      vertexKeys: [],
+      edgeKeys: [],
+      faceIndices: [],
+      historyLabel: 'Merge vertices',
+      message: `Merged ${vKeys.size} vertices at center`,
+    });
+  };
+
+  const handleLoopSelect = () => {
+    if (!selectedObj || selectedEdgeKeys.length === 0) {
+      setStatusMessage('Select an edge first to trace its loop');
+      return;
+    }
+    const base = getBaseEditableMesh(selectedObj);
+    const loop = getEdgeLoop(base, selectedEdgeKeys[0]);
+    setSelectedEdgeKeys(loop);
+    setStatusMessage(`Selected edge loop (${loop.length} edges)`);
+  };
+
+  const handleLoopCut = () => {
+    if (!selectedObj) return;
+    const base = getBaseEditableMesh(selectedObj);
+    if (selectedEdgeKeys.length > 0) {
+      const mesh = loopCutAtEdge(base, selectedEdgeKeys[0]);
+      updateObjectMesh(selectedObj.id, mesh, {
+        edgeKeys: [],
+        historyLabel: 'Loop Cut',
+        message: `Loop Cut perpendicular to edge → ${getMeshStats(mesh).triangles} tris`,
+      });
+    } else {
+      const mesh = sliceMeshByPlane(base, sliceAxis, sliceOffset, false);
+      updateObjectMesh(selectedObj.id, mesh, {
+        vertexKeys: [],
+        edgeKeys: [],
+        faceIndices: [],
+        historyLabel: 'Loop Cut',
+        message: `Loop Cut along ${sliceAxis.toUpperCase()}=${sliceOffset.toFixed(2)} → ${getMeshStats(mesh).triangles} tris`,
+      });
+    }
   };
 
   const handleSubdivide = () => {
     if (!selectedObj) return;
-    const base = getActiveEditableMesh(selectedObj);
-    const mesh = subdivideMesh(base, selectedFaceIndices);
-    const nextStats = getMeshStats(mesh);
-    updateObjectMesh(
-      selectedObj.id,
-      mesh,
-      [],
-      `Subdivided ${selectedFaceIndices.length > 0 ? 'selected face(s)' : 'mesh'} → ${nextStats.triangles} tris`
-    );
+    const base = getBaseEditableMesh(selectedObj);
+    const mesh = subdivideMesh(base, editSubMode === 'face' ? selectedFaceIndices : []);
+    updateObjectMesh(selectedObj.id, mesh, {
+      vertexKeys: [],
+      edgeKeys: [],
+      faceIndices: [],
+      historyLabel: 'Subdivide',
+      message: `Subdivided → ${getMeshStats(mesh).triangles} tris`,
+    });
   };
 
   const handleSimplify = () => {
     if (!selectedObj) return;
-    const base = getActiveEditableMesh(selectedObj);
+    const base = getBaseEditableMesh(selectedObj);
     const mesh = simplifyMesh(base, 0.22);
-    const nextStats = getMeshStats(mesh);
-    updateObjectMesh(selectedObj.id, mesh, [], `Simplified mesh → ${nextStats.triangles} tris`);
+    updateObjectMesh(selectedObj.id, mesh, {
+      vertexKeys: [],
+      edgeKeys: [],
+      faceIndices: [],
+      historyLabel: 'Simplify',
+      message: `Simplified → ${getMeshStats(mesh).triangles} tris`,
+    });
   };
 
   const handleScaleFace = (factor: number) => {
     if (!selectedObj || selectedFaceIndices.length === 0) return;
-    const base = getActiveEditableMesh(selectedObj);
+    const base = getBaseEditableMesh(selectedObj);
     const mesh = scaleFaces(base, selectedFaceIndices, factor);
-    updateObjectMesh(selectedObj.id, mesh, selectedFaceIndices, `Scaled selected face (${factor}×)`);
+    updateObjectMesh(selectedObj.id, mesh, {
+      faceIndices: selectedFaceIndices,
+      historyLabel: 'Scale face',
+      message: `Scaled selected face (${factor}×)`,
+    });
   };
 
   const handleSlice = (discardHalf: boolean) => {
     if (!selectedObj) return;
-    const base = getActiveEditableMesh(selectedObj);
+    const base = getBaseEditableMesh(selectedObj);
     const mesh = sliceMeshByPlane(base, sliceAxis, sliceOffset, discardHalf);
-    const nextStats = getMeshStats(mesh);
-    updateObjectMesh(
-      selectedObj.id,
-      mesh,
-      [],
-      `${discardHalf ? 'Trimmed' : 'Sliced'} along ${sliceAxis.toUpperCase()}=${sliceOffset.toFixed(2)} → ${nextStats.triangles} tris`
-    );
+    updateObjectMesh(selectedObj.id, mesh, {
+      vertexKeys: [],
+      edgeKeys: [],
+      faceIndices: [],
+      historyLabel: discardHalf ? 'Trim half' : 'Bisect slice',
+      message: `${discardHalf ? 'Trimmed' : 'Sliced'} along ${sliceAxis.toUpperCase()}=${sliceOffset.toFixed(2)} → ${getMeshStats(mesh).triangles} tris`,
+    });
   };
 
   const handleFillSelectedFace = () => {
     if (!selectedObj) return;
     const tex = ensurePaintTextureForObject(selectedObj.id);
     if (!tex) return;
-    const editable = getActiveEditableMesh(selectedObj);
+    const editable = getBaseEditableMesh(selectedObj);
     const canvas = document.createElement('canvas');
     canvas.width = tex.size;
     canvas.height = tex.size;
@@ -413,7 +622,7 @@ export const ModelerWorkspace: React.FC = () => {
 
       const albedoDataUrl = canvas.toDataURL('image/png');
       const derived = deriveNormalAndRoughnessFromCanvas(canvas, tex.normalStrength);
-      updateTexture(tex.id, { albedoDataUrl, ...derived });
+      updateTexture(tex.id, { albedoDataUrl, ...derived }, true);
       setStatusMessage(
         tris ? `Filled selected face with ${paintColor}` : `Filled entire texture with ${paintColor}`
       );
@@ -436,6 +645,7 @@ export const ModelerWorkspace: React.FC = () => {
       500
     );
     camera.position.set(5.2, 3.8, 6.2);
+    cameraRef.current = camera;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -471,11 +681,11 @@ export const ModelerWorkspace: React.FC = () => {
     scene.add(axes);
     axesRef.current = axes;
 
-    // Face selection highlight overlay mesh
+    // Edit Mode Overlays: Face highlight, Vertices, Selected Vertices, Edges, Selected Edges
     const highlightMat = new THREE.MeshBasicMaterial({
       color: 0xff9f1c,
       transparent: true,
-      opacity: 0.48,
+      opacity: 0.45,
       side: THREE.DoubleSide,
       depthTest: true,
       polygonOffset: true,
@@ -488,6 +698,57 @@ export const ModelerWorkspace: React.FC = () => {
     scene.add(highlightMesh);
     highlightMeshRef.current = highlightMesh;
 
+    const allVertsMat = new THREE.PointsMaterial({
+      color: 0x62a8ff,
+      size: 7,
+      sizeAttenuation: false,
+      depthTest: false,
+    });
+    const allVertsPts = new THREE.Points(new THREE.BufferGeometry(), allVertsMat);
+    allVertsPts.visible = false;
+    allVertsPts.renderOrder = 15;
+    scene.add(allVertsPts);
+    allVerticesPointsRef.current = allVertsPts;
+
+    const selVertsMat = new THREE.PointsMaterial({
+      color: 0xff8c1a,
+      size: 11,
+      sizeAttenuation: false,
+      depthTest: false,
+    });
+    const selVertsPts = new THREE.Points(new THREE.BufferGeometry(), selVertsMat);
+    selVertsPts.visible = false;
+    selVertsPts.renderOrder = 16;
+    scene.add(selVertsPts);
+    selVerticesPointsRef.current = selVertsPts;
+
+    const allEdgesMat = new THREE.LineBasicMaterial({
+      color: 0x4f8cff,
+      transparent: true,
+      opacity: 0.55,
+      depthTest: true,
+    });
+    const allEdgesLines = new THREE.LineSegments(new THREE.BufferGeometry(), allEdgesMat);
+    allEdgesLines.visible = false;
+    allEdgesLines.renderOrder = 12;
+    scene.add(allEdgesLines);
+    allEdgesLinesRef.current = allEdgesLines;
+
+    const selEdgesMat = new THREE.LineBasicMaterial({
+      color: 0xff9f1c,
+      depthTest: false,
+    });
+    const selEdgesLines = new THREE.LineSegments(new THREE.BufferGeometry(), selEdgesMat);
+    selEdgesLines.visible = false;
+    selEdgesLines.renderOrder = 17;
+    scene.add(selEdgesLines);
+    selEdgesLinesRef.current = selEdgesLines;
+
+    const subPivot = new THREE.Object3D();
+    subPivot.name = 'EditSubPivot';
+    scene.add(subPivot);
+    subPivotRef.current = subPivot;
+
     const orbit = new OrbitControls(camera, renderer.domElement);
     orbit.enableDamping = true;
     orbit.dampingFactor = 0.08;
@@ -498,7 +759,7 @@ export const ModelerWorkspace: React.FC = () => {
     };
     orbitRef.current = orbit;
 
-    // Unity-style Flythrough Camera state (Hold RMB + WASD / Q / E / Shift + Scroll speed)
+    // Unity-style Flythrough Camera
     const fly = {
       active: false,
       lastX: 0,
@@ -515,22 +776,120 @@ export const ModelerWorkspace: React.FC = () => {
     const flyMove = new THREE.Vector3();
     const worldUp = new THREE.Vector3(0, 1, 0);
 
+    // Box / Marquee selection state
+    const marquee = {
+      active: false,
+      startX: 0,
+      startY: 0,
+      endX: 0,
+      endY: 0,
+      additive: false,
+    };
+
     const onContextMenu = (ev: MouseEvent) => ev.preventDefault();
     renderer.domElement.addEventListener('contextmenu', onContextMenu);
+
+    // Helper: Vertex Snap in world space to nearest vertex of other meshes
+    const findNearestWorldVertex = (pos: THREE.Vector3, excludeObjId?: string): THREE.Vector3 | null => {
+      let best: THREE.Vector3 | null = null;
+      let bestDistSq = 0.45 * 0.45;
+      const v = new THREE.Vector3();
+
+      for (const [id, mesh] of meshMapRef.current.entries()) {
+        if (id === excludeObjId || !mesh.visible) continue;
+        const posAttr = mesh.geometry.getAttribute('position');
+        if (!posAttr) continue;
+        mesh.updateMatrixWorld();
+        const step = posAttr.count > 600 ? Math.ceil(posAttr.count / 600) : 1;
+        for (let i = 0; i < posAttr.count; i += step) {
+          v.fromBufferAttribute(posAttr, i).applyMatrix4(mesh.matrixWorld);
+          const dSq = v.distanceToSquared(pos);
+          if (dSq < bestDistSq) {
+            bestDistSq = dSq;
+            best = v.clone();
+          }
+        }
+      }
+      return best;
+    };
 
     const tControls = new TransformControls(camera, renderer.domElement);
     tControls.addEventListener('dragging-changed', (e) => {
       if (!fly.active) orbit.enabled = !e.value;
+      if (!e.value && subDragRef.current?.active) {
+        subDragRef.current.active = false;
+        subDragRef.current = null;
+      }
     });
+
     tControls.addEventListener('mouseDown', () => {
-      useStudioStore.getState().pushUndoSnapshot();
+      const st = useStudioStore.getState();
+      if (tControls.object === subPivot && st.editorMode === 'edit' && st.selectedObjectId) {
+        const obj = st.objects.find((o) => o.id === st.selectedObjectId);
+        const mesh = meshMapRef.current.get(st.selectedObjectId);
+        if (!obj || !mesh) return;
+        const baseMesh = obj.customMesh ?? createEditableMeshFromPrimitive(obj.primitive, obj.segments);
+        const vKeys = collectSelectedVertexKeys(
+          baseMesh,
+          st.editSubMode,
+          st.selectedVertexKeys,
+          st.selectedEdgeKeys,
+          st.selectedFaceIndices
+        );
+        if (vKeys.size === 0) return;
+        st.pushUndoSnapshot(`Move ${st.editSubMode}`);
+        mesh.updateMatrixWorld();
+        subDragRef.current = {
+          active: true,
+          objectId: obj.id,
+          baseMesh: { positions: [...baseMesh.positions], uvs: [...baseMesh.uvs] },
+          vertexKeys: vKeys,
+          startWorldPos: subPivot.position.clone(),
+          invObjectMatrix: mesh.matrixWorld.clone().invert(),
+        };
+      } else {
+        st.pushUndoSnapshot('Transform object');
+      }
     });
+
     tControls.addEventListener('objectChange', () => {
       const attached = tControls.object;
       if (!attached) return;
+      const st = useStudioStore.getState();
+
+      // Live Sub-element Gizmo Drag in Edit Mode
+      if (attached === subPivot && subDragRef.current?.active) {
+        const drag = subDragRef.current;
+        const curWorld = subPivot.position.clone();
+        if (st.vertexSnapEnabled) {
+          const snapped = findNearestWorldVertex(curWorld, drag.objectId);
+          if (snapped) {
+            curWorld.copy(snapped);
+            subPivot.position.copy(snapped);
+          }
+        }
+        const localStart = drag.startWorldPos.clone().applyMatrix4(drag.invObjectMatrix);
+        const localNow = curWorld.clone().applyMatrix4(drag.invObjectMatrix);
+        const localDelta = localNow.sub(localStart);
+
+        const { mesh, nextVertexKeys } = translateVertices(drag.baseMesh, drag.vertexKeys, localDelta);
+        st.updateObjectMesh(drag.objectId, mesh, {
+          vertexKeys: st.editSubMode === 'vertex' ? nextVertexKeys : undefined,
+          skipHistory: true,
+        });
+        return;
+      }
+
+      // Standard Object Transform
       const objId = attached.userData.studioId as string | undefined;
       if (!objId) return;
-      useStudioStore.getState().updateObject(objId, {
+
+      if (st.vertexSnapEnabled && st.transformMode === 'translate') {
+        const snapped = findNearestWorldVertex(attached.position, objId);
+        if (snapped) attached.position.copy(snapped);
+      }
+
+      st.updateObject(objId, {
         position: {
           x: Number(attached.position.x.toFixed(3)),
           y: Number(attached.position.y.toFixed(3)),
@@ -551,9 +910,18 @@ export const ModelerWorkspace: React.FC = () => {
     scene.add(tControls.getHelper());
     transformControlsRef.current = tControls;
 
-    // --- Raycasting for Object Selection, Face Selection, and 3D Face Painting ---
+    // --- Raycasting & Screen Projection Helpers ---
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
+
+    const projectWorldToScreen = (worldPos: THREE.Vector3, rect: DOMRect) => {
+      const ndc = worldPos.clone().project(camera);
+      return {
+        x: (ndc.x * 0.5 + 0.5) * rect.width,
+        y: (-ndc.y * 0.5 + 0.5) * rect.height,
+        inFront: ndc.z >= -1 && ndc.z <= 1,
+      };
+    };
 
     const getHitOnMeshes = (ev: PointerEvent, targetMesh?: THREE.Mesh | null) => {
       const rect = renderer.domElement.getBoundingClientRect();
@@ -605,8 +973,12 @@ export const ModelerWorkspace: React.FC = () => {
       const editable = obj.customMesh ?? createEditableMeshFromPrimitive(obj.primitive, obj.segments);
       let activeFaces = st.selectedFaceIndices;
 
-      // Auto-select the clicked face if "Lock to Selected Face" is ON and no face is selected
-      if (st.paintOnlySelectedFace && activeFaces.length === 0 && hit.faceIndex !== undefined && hit.faceIndex !== null) {
+      if (
+        st.paintOnlySelectedFace &&
+        activeFaces.length === 0 &&
+        hit.faceIndex !== undefined &&
+        hit.faceIndex !== null
+      ) {
         activeFaces = getCoplanarFaceGroup(editable, hit.faceIndex, st.selectCoplanarFaces);
         st.setSelectedFaceIndices(activeFaces);
       }
@@ -658,8 +1030,69 @@ export const ModelerWorkspace: React.FC = () => {
       renderer.domElement.style.cursor = '';
     };
 
+    const applyMarqueeSelection = () => {
+      const st = useStudioStore.getState();
+      const currentObj = st.objects.find((o) => o.id === st.selectedObjectId);
+      const currentMesh = st.selectedObjectId ? meshMapRef.current.get(st.selectedObjectId) : null;
+      if (!currentObj || !currentMesh) return;
+
+      const rect = renderer.domElement.getBoundingClientRect();
+      const minX = Math.min(marquee.startX, marquee.endX);
+      const maxX = Math.max(marquee.startX, marquee.endX);
+      const minY = Math.min(marquee.startY, marquee.endY);
+      const maxY = Math.max(marquee.startY, marquee.endY);
+
+      const editable =
+        currentObj.customMesh ?? createEditableMeshFromPrimitive(currentObj.primitive, currentObj.segments);
+      currentMesh.updateMatrixWorld();
+
+      const inBox = (localPos: THREE.Vector3) => {
+        const w = localPos.clone().applyMatrix4(currentMesh.matrixWorld);
+        const s = projectWorldToScreen(w, rect);
+        return s.inFront && s.x >= minX && s.x <= maxX && s.y >= minY && s.y <= maxY;
+      };
+
+      if (st.editSubMode === 'vertex') {
+        const verts = extractUniqueVertices(editable);
+        const picked = verts.filter((v) => inBox(v.position)).map((v) => v.key);
+        const next = marquee.additive
+          ? Array.from(new Set([...st.selectedVertexKeys, ...picked]))
+          : picked;
+        st.setSelectedVertexKeys(next);
+        st.setStatusMessage(`Box Selected ${next.length} vertex(es)`);
+      } else if (st.editSubMode === 'edge') {
+        const edges = extractUniqueEdges(editable);
+        const picked = edges
+          .filter((e) => inBox(e.a.clone().add(e.b).multiplyScalar(0.5)))
+          .map((e) => e.key);
+        const next = marquee.additive
+          ? Array.from(new Set([...st.selectedEdgeKeys, ...picked]))
+          : picked;
+        st.setSelectedEdgeKeys(next);
+        st.setStatusMessage(`Box Selected ${next.length} edge(s)`);
+      } else {
+        const triCount = Math.floor(editable.positions.length / 9);
+        const picked: number[] = [];
+        const c = new THREE.Vector3();
+        for (let i = 0; i < triCount; i++) {
+          const b = i * 9;
+          c.set(
+            (editable.positions[b] + editable.positions[b + 3] + editable.positions[b + 6]) / 3,
+            (editable.positions[b + 1] + editable.positions[b + 4] + editable.positions[b + 7]) / 3,
+            (editable.positions[b + 2] + editable.positions[b + 5] + editable.positions[b + 8]) / 3
+          );
+          if (inBox(c)) picked.push(i);
+        }
+        const next = marquee.additive
+          ? Array.from(new Set([...st.selectedFaceIndices, ...picked]))
+          : picked;
+        st.setSelectedFaceIndices(next);
+        st.setStatusMessage(`Box Selected ${next.length} triangle(s)`);
+      }
+    };
+
     const onPointerDown = (ev: PointerEvent) => {
-      // Unity Flythrough: Hold Right Mouse Button
+      // Unity Flythrough: Hold RMB
       if (ev.button === 2) {
         ev.preventDefault();
         fly.active = true;
@@ -682,6 +1115,20 @@ export const ModelerWorkspace: React.FC = () => {
       if (ev.button !== 0 || tControls.dragging || fly.active) return;
       const st = useStudioStore.getState();
 
+      // Box / Marquee Selection in Edit Mode
+      if (st.editorMode === 'edit' && st.boxSelectActive) {
+        const rect = renderer.domElement.getBoundingClientRect();
+        marquee.active = true;
+        marquee.startX = ev.clientX - rect.left;
+        marquee.startY = ev.clientY - rect.top;
+        marquee.endX = marquee.startX;
+        marquee.endY = marquee.startY;
+        marquee.additive = ev.shiftKey;
+        orbit.enabled = false;
+        setMarqueeRect({ left: marquee.startX, top: marquee.startY, width: 0, height: 0 });
+        return;
+      }
+
       if (st.editorMode === 'object') {
         const hit = getHitOnMeshes(ev);
         if (hit) {
@@ -695,11 +1142,77 @@ export const ModelerWorkspace: React.FC = () => {
       const currentMesh = st.selectedObjectId ? meshMapRef.current.get(st.selectedObjectId) : null;
       if (!currentObj || !currentMesh) return;
 
-      const hit = getHitOnMeshes(ev, currentMesh);
-      if (!hit || hit.faceIndex === undefined || hit.faceIndex === null) return;
-
       const editable =
         currentObj.customMesh ?? createEditableMeshFromPrimitive(currentObj.primitive, currentObj.segments);
+      const rect = renderer.domElement.getBoundingClientRect();
+      const clickX = ev.clientX - rect.left;
+      const clickY = ev.clientY - rect.top;
+
+      // Edit Mode: Vertex Picking
+      if (st.editorMode === 'edit' && st.editSubMode === 'vertex') {
+        currentMesh.updateMatrixWorld();
+        const verts = extractUniqueVertices(editable);
+        let bestKey: string | null = null;
+        let bestDist = 18;
+        for (const v of verts) {
+          const s = projectWorldToScreen(v.position.clone().applyMatrix4(currentMesh.matrixWorld), rect);
+          if (!s.inFront) continue;
+          const d = Math.hypot(s.x - clickX, s.y - clickY);
+          if (d < bestDist) {
+            bestDist = d;
+            bestKey = v.key;
+          }
+        }
+        if (bestKey) {
+          if (ev.shiftKey) {
+            const set = new Set(st.selectedVertexKeys);
+            if (set.has(bestKey)) set.delete(bestKey);
+            else set.add(bestKey);
+            st.setSelectedVertexKeys(Array.from(set));
+          } else {
+            st.setSelectedVertexKeys([bestKey]);
+          }
+        }
+        return;
+      }
+
+      // Edit Mode: Edge Picking (+ Alt+Click Loop Select)
+      if (st.editorMode === 'edit' && st.editSubMode === 'edge') {
+        currentMesh.updateMatrixWorld();
+        const edges = extractUniqueEdges(editable);
+        let bestKey: string | null = null;
+        let bestDist = 14;
+        for (const e of edges) {
+          const sa = projectWorldToScreen(e.a.clone().applyMatrix4(currentMesh.matrixWorld), rect);
+          const sb = projectWorldToScreen(e.b.clone().applyMatrix4(currentMesh.matrixWorld), rect);
+          if (!sa.inFront || !sb.inFront) continue;
+          const d = pointToSegmentDist2D(clickX, clickY, sa.x, sa.y, sb.x, sb.y);
+          if (d < bestDist) {
+            bestDist = d;
+            bestKey = e.key;
+          }
+        }
+        if (bestKey) {
+          const picked = ev.altKey ? getEdgeLoop(editable, bestKey) : [bestKey];
+          if (ev.shiftKey) {
+            const set = new Set(st.selectedEdgeKeys);
+            const allIn = picked.every((k) => set.has(k));
+            for (const k of picked) {
+              if (allIn) set.delete(k);
+              else set.add(k);
+            }
+            st.setSelectedEdgeKeys(Array.from(set));
+          } else {
+            st.setSelectedEdgeKeys(picked);
+          }
+          if (ev.altKey) st.setStatusMessage(`Loop Selected ${picked.length} edges`);
+        }
+        return;
+      }
+
+      // Face Picking or 3D Face Paint
+      const hit = getHitOnMeshes(ev, currentMesh);
+      if (!hit || hit.faceIndex === undefined || hit.faceIndex === null) return;
 
       if (st.editorMode === 'edit' || (st.editorMode === 'paint' && ev.shiftKey)) {
         const group = getCoplanarFaceGroup(editable, hit.faceIndex, st.selectCoplanarFaces);
@@ -728,7 +1241,6 @@ export const ModelerWorkspace: React.FC = () => {
         const dy = ev.clientY - fly.lastY;
         fly.lastX = ev.clientX;
         fly.lastY = ev.clientY;
-
         const sensitivity = 0.0032;
         fly.yaw -= dx * sensitivity;
         fly.pitch = Math.max(
@@ -737,6 +1249,19 @@ export const ModelerWorkspace: React.FC = () => {
         );
         flyEuler.set(fly.pitch, fly.yaw, 0, 'YXZ');
         camera.quaternion.setFromEuler(flyEuler);
+        return;
+      }
+
+      if (marquee.active) {
+        const rect = renderer.domElement.getBoundingClientRect();
+        marquee.endX = ev.clientX - rect.left;
+        marquee.endY = ev.clientY - rect.top;
+        setMarqueeRect({
+          left: Math.min(marquee.startX, marquee.endX),
+          top: Math.min(marquee.startY, marquee.endY),
+          width: Math.abs(marquee.endX - marquee.startX),
+          height: Math.abs(marquee.endY - marquee.startY),
+        });
         return;
       }
 
@@ -755,6 +1280,15 @@ export const ModelerWorkspace: React.FC = () => {
         stopFlyMode();
       }
 
+      if (marquee.active) {
+        marquee.active = false;
+        setMarqueeRect(null);
+        if (!fly.active) orbit.enabled = true;
+        applyMarqueeSelection();
+        useStudioStore.getState().setBoxSelectActive(false);
+        return;
+      }
+
       const session = paintSessionRef.current;
       if (!session || !session.active) return;
       session.active = false;
@@ -764,7 +1298,7 @@ export const ModelerWorkspace: React.FC = () => {
       const tex = st.textures.find((t) => t.id === session.textureId);
       const albedoDataUrl = session.canvas.toDataURL('image/png');
       const derived = deriveNormalAndRoughnessFromCanvas(session.canvas, tex?.normalStrength ?? 2.0);
-      st.updateTexture(session.textureId, { albedoDataUrl, ...derived });
+      st.updateTexture(session.textureId, { albedoDataUrl, ...derived }, true);
       session.canvasTex.dispose();
       paintSessionRef.current = null;
     };
@@ -809,9 +1343,13 @@ export const ModelerWorkspace: React.FC = () => {
         else useStudioStore.getState().undo();
         return;
       }
-      // Unity Focus Selected Object (F)
+
+      const st = useStudioStore.getState();
+      if (ev.code === 'KeyB' && st.editorMode === 'edit') {
+        st.setBoxSelectActive(!st.boxSelectActive);
+        return;
+      }
       if (ev.code === 'KeyF') {
-        const st = useStudioStore.getState();
         const sel = st.objects.find((o) => o.id === st.selectedObjectId);
         if (sel) {
           const targetPos = new THREE.Vector3(sel.position.x, sel.position.y, sel.position.z);
@@ -826,12 +1364,12 @@ export const ModelerWorkspace: React.FC = () => {
         }
         return;
       }
-      if (ev.key === '1') useStudioStore.getState().setEditorMode('object');
-      if (ev.key === '2') useStudioStore.getState().setEditorMode('edit');
-      if (ev.key === '3') useStudioStore.getState().setEditorMode('paint');
-      if (ev.code === 'KeyG') useStudioStore.getState().setTransformMode('translate');
-      if (ev.code === 'KeyR') useStudioStore.getState().setTransformMode('rotate');
-      if (ev.code === 'KeyS') useStudioStore.getState().setTransformMode('scale');
+      if (ev.key === '1') st.setEditorMode('object');
+      if (ev.key === '2') st.setEditorMode('edit');
+      if (ev.key === '3') st.setEditorMode('paint');
+      if (ev.code === 'KeyG') st.setTransformMode('translate');
+      if (ev.code === 'KeyR') st.setTransformMode('rotate');
+      if (ev.code === 'KeyS') st.setTransformMode('scale');
     };
 
     const onKeyUp = (ev: KeyboardEvent) => {
@@ -903,6 +1441,14 @@ export const ModelerWorkspace: React.FC = () => {
       orbit.dispose();
       highlightMesh.geometry.dispose();
       highlightMat.dispose();
+      allVertsPts.geometry.dispose();
+      allVertsMat.dispose();
+      selVertsPts.geometry.dispose();
+      selVertsMat.dispose();
+      allEdgesLines.geometry.dispose();
+      allEdgesMat.dispose();
+      selEdgesLines.geometry.dispose();
+      selEdgesMat.dispose();
       renderer.dispose();
       meshMapRef.current.forEach((m) => {
         m.geometry.dispose();
@@ -916,6 +1462,16 @@ export const ModelerWorkspace: React.FC = () => {
       }
     };
   }, []);
+
+  // --- Sync Snapping & Transform Space ---
+  useEffect(() => {
+    const tc = transformControlsRef.current;
+    if (!tc) return;
+    tc.setSpace(transformSpace);
+    tc.setTranslationSnap(gridSnapEnabled ? gridSnapStep : null);
+    tc.setRotationSnap(gridSnapEnabled ? THREE.MathUtils.degToRad(angleSnapDegrees) : null);
+    tc.setScaleSnap(gridSnapEnabled ? Math.max(0.05, gridSnapStep) : null);
+  }, [transformSpace, gridSnapEnabled, gridSnapStep, angleSnapDegrees]);
 
   // --- Sync Lighting & Theme-Adaptive Grid ---
   useEffect(() => {
@@ -964,7 +1520,7 @@ export const ModelerWorkspace: React.FC = () => {
     if (axesRef.current) axesRef.current.visible = showAxes;
   }, [showAxes]);
 
-  // --- Sync Scene Meshes, Materials, and Gizmos ---
+  // --- Sync Scene Meshes (evaluating Modifier Stack when in Object/Paint Mode, base mesh in Edit Mode) ---
   useEffect(() => {
     const scene = sceneRef.current;
     const tControls = transformControlsRef.current;
@@ -983,7 +1539,11 @@ export const ModelerWorkspace: React.FC = () => {
 
     for (const obj of objects) {
       let mesh = meshMapRef.current.get(obj.id);
-      const nextGeo = buildGeometryForObject(obj);
+      // In Edit Mode on the selected object, edit its base cage directly; otherwise evaluate modifier stack!
+      const useModifiers = !(editorMode === 'edit' && obj.id === selectedObjectId);
+      const nextGeo = useModifiers
+        ? buildGeometryForObject(obj, objects)
+        : buildGeometryForObject({ ...obj, modifiers: [] }, objects);
       const nextMat = createMaterialForObject(obj, textures, shaders, textureCacheRef.current);
 
       if (!mesh) {
@@ -1020,75 +1580,178 @@ export const ModelerWorkspace: React.FC = () => {
         mesh.scale.set(obj.scale.x, obj.scale.y, obj.scale.z);
       }
     }
-
-    const selectedMesh = selectedObjectId ? meshMapRef.current.get(selectedObjectId) : null;
-    if (selectedMesh && selectedMesh.visible && editorMode === 'object') {
-      tControls.attach(selectedMesh);
-    } else {
-      tControls.detach();
-    }
   }, [objects, selectedObjectId, textures, shaders, editorMode]);
 
-  // --- Sync Face Selection Highlight Mesh ---
+  // --- Sync Edit Overlays (Vertices / Edges / Faces) & Live Gizmo Attachment ---
   useEffect(() => {
     const hl = highlightMeshRef.current;
-    if (!hl) return;
+    const allVerts = allVerticesPointsRef.current;
+    const selVerts = selVerticesPointsRef.current;
+    const allEdges = allEdgesLinesRef.current;
+    const selEdges = selEdgesLinesRef.current;
+    const tControls = transformControlsRef.current;
+    const subPivot = subPivotRef.current;
+    if (!hl || !allVerts || !selVerts || !allEdges || !selEdges || !tControls || !subPivot) return;
 
-    if (
-      !selectedObj ||
-      !selectedObj.visible ||
-      selectedFaceIndices.length === 0 ||
-      editorMode === 'object'
-    ) {
+    const selectedMesh = selectedObjectId ? meshMapRef.current.get(selectedObjectId) : null;
+
+    if (!selectedObj || !selectedObj.visible || !selectedMesh) {
       hl.visible = false;
+      allVerts.visible = false;
+      selVerts.visible = false;
+      allEdges.visible = false;
+      selEdges.visible = false;
+      tControls.detach();
       return;
     }
 
-    const editable = getActiveEditableMesh(selectedObj);
-    const triCount = Math.floor(editable.positions.length / 9);
-    const hlPositions: number[] = [];
+    const syncTransform = (target: THREE.Object3D) => {
+      target.position.set(selectedObj.position.x, selectedObj.position.y, selectedObj.position.z);
+      target.rotation.set(
+        THREE.MathUtils.degToRad(selectedObj.rotation.x),
+        THREE.MathUtils.degToRad(selectedObj.rotation.y),
+        THREE.MathUtils.degToRad(selectedObj.rotation.z)
+      );
+      target.scale.set(selectedObj.scale.x, selectedObj.scale.y, selectedObj.scale.z);
+    };
 
-    for (const idx of selectedFaceIndices) {
-      if (idx < 0 || idx >= triCount) continue;
-      const b = idx * 9;
-      for (let k = 0; k < 9; k++) {
-        hlPositions.push(editable.positions[b + k]);
+    if (editorMode === 'object') {
+      hl.visible = false;
+      allVerts.visible = false;
+      selVerts.visible = false;
+      allEdges.visible = false;
+      selEdges.visible = false;
+      tControls.setMode(transformMode);
+      tControls.attach(selectedMesh);
+      return;
+    }
+
+    const editable = getBaseEditableMesh(selectedObj);
+
+    // Face highlight (used in Face Edit Mode & Paint Mode)
+    const showFaces =
+      (editorMode === 'edit' && editSubMode === 'face') || editorMode === 'paint';
+    if (showFaces && selectedFaceIndices.length > 0) {
+      const triCount = Math.floor(editable.positions.length / 9);
+      const hlPos: number[] = [];
+      for (const idx of selectedFaceIndices) {
+        if (idx < 0 || idx >= triCount) continue;
+        const b = idx * 9;
+        for (let k = 0; k < 9; k++) hlPos.push(editable.positions[b + k]);
+      }
+      if (hlPos.length > 0) {
+        hl.geometry.dispose();
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(hlPos, 3));
+        hl.geometry = geo;
+        syncTransform(hl);
+        (hl.material as THREE.MeshBasicMaterial).color.setHex(
+          editorMode === 'paint' ? 0x38e8ff : 0xff9f1c
+        );
+        hl.visible = true;
+      } else {
+        hl.visible = false;
+      }
+    } else {
+      hl.visible = false;
+    }
+
+    // Vertex Overlay
+    if (editorMode === 'edit' && editSubMode === 'vertex') {
+      const verts = extractUniqueVertices(editable);
+      const selSet = new Set(selectedVertexKeys);
+      const allPos: number[] = [];
+      const selPos: number[] = [];
+      for (const v of verts) {
+        allPos.push(v.position.x, v.position.y, v.position.z);
+        if (selSet.has(v.key)) selPos.push(v.position.x, v.position.y, v.position.z);
+      }
+      allVerts.geometry.dispose();
+      const gAll = new THREE.BufferGeometry();
+      gAll.setAttribute('position', new THREE.Float32BufferAttribute(allPos, 3));
+      allVerts.geometry = gAll;
+      syncTransform(allVerts);
+      allVerts.visible = true;
+
+      selVerts.geometry.dispose();
+      const gSel = new THREE.BufferGeometry();
+      gSel.setAttribute('position', new THREE.Float32BufferAttribute(selPos, 3));
+      selVerts.geometry = gSel;
+      syncTransform(selVerts);
+      selVerts.visible = selPos.length > 0;
+    } else {
+      allVerts.visible = false;
+      selVerts.visible = false;
+    }
+
+    // Edge Overlay
+    if (editorMode === 'edit' && editSubMode === 'edge') {
+      const edges = extractUniqueEdges(editable);
+      const selSet = new Set(selectedEdgeKeys);
+      const allPos: number[] = [];
+      const selPos: number[] = [];
+      for (const e of edges) {
+        allPos.push(e.a.x, e.a.y, e.a.z, e.b.x, e.b.y, e.b.z);
+        if (selSet.has(e.key)) selPos.push(e.a.x, e.a.y, e.a.z, e.b.x, e.b.y, e.b.z);
+      }
+      allEdges.geometry.dispose();
+      const gAll = new THREE.BufferGeometry();
+      gAll.setAttribute('position', new THREE.Float32BufferAttribute(allPos, 3));
+      allEdges.geometry = gAll;
+      syncTransform(allEdges);
+      allEdges.visible = true;
+
+      selEdges.geometry.dispose();
+      const gSel = new THREE.BufferGeometry();
+      gSel.setAttribute('position', new THREE.Float32BufferAttribute(selPos, 3));
+      selEdges.geometry = gSel;
+      syncTransform(selEdges);
+      selEdges.visible = selPos.length > 0;
+    } else {
+      allEdges.visible = false;
+      selEdges.visible = false;
+    }
+
+    // Attach Live Translate Gizmo to Selected Vertex/Edge/Face Centroid in Edit Mode!
+    if (editorMode === 'edit' && !boxSelectActive) {
+      const vKeys = collectSelectedVertexKeys(
+        editable,
+        editSubMode,
+        selectedVertexKeys,
+        selectedEdgeKeys,
+        selectedFaceIndices
+      );
+      const localCenter = getSelectionCentroid(editable, vKeys);
+      if (localCenter) {
+        selectedMesh.updateMatrixWorld();
+        const worldCenter = localCenter.clone().applyMatrix4(selectedMesh.matrixWorld);
+        if (!subDragRef.current?.active) {
+          subPivot.position.copy(worldCenter);
+        }
+        tControls.setMode('translate');
+        tControls.attach(subPivot);
+        return;
       }
     }
 
-    if (hlPositions.length === 0) {
-      hl.visible = false;
-      return;
-    }
+    tControls.detach();
+  }, [
+    selectedObj,
+    selectedObjectId,
+    editorMode,
+    editSubMode,
+    transformMode,
+    selectedVertexKeys,
+    selectedEdgeKeys,
+    selectedFaceIndices,
+    boxSelectActive,
+  ]);
 
-    hl.geometry.dispose();
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute(hlPositions, 3));
-    hl.geometry = geo;
-    hl.position.set(selectedObj.position.x, selectedObj.position.y, selectedObj.position.z);
-    hl.rotation.set(
-      THREE.MathUtils.degToRad(selectedObj.rotation.x),
-      THREE.MathUtils.degToRad(selectedObj.rotation.y),
-      THREE.MathUtils.degToRad(selectedObj.rotation.z)
-    );
-    hl.scale.set(selectedObj.scale.x, selectedObj.scale.y, selectedObj.scale.z);
-    (hl.material as THREE.MeshBasicMaterial).color.setHex(
-      editorMode === 'paint' ? 0x38e8ff : 0xff9f1c
-    );
-    hl.visible = true;
-  }, [selectedObj, selectedFaceIndices, editorMode]);
-
-  useEffect(() => {
-    if (transformControlsRef.current) {
-      transformControlsRef.current.setMode(transformMode);
-    }
-  }, [transformMode]);
-
-  // --- Panel Contents ---
+  // --- Left Panel ---
   const leftContent = (
     <>
       <div>
-        <div className="section-title">Add Primitive</div>
+        <div className="section-title">Add Primitive / Import</div>
         <div className="primitive-grid">
           {PRIMITIVES.map((p) => (
             <button key={p.type} className="btn sm" onClick={() => addObject(p.type)}>
@@ -1096,7 +1759,25 @@ export const ModelerWorkspace: React.FC = () => {
               {p.label}
             </button>
           ))}
+          <button
+            className="btn sm primary"
+            onClick={() => fileInputRef.current?.click()}
+            title="Import .glb, .gltf, .obj, or .fbx"
+          >
+            <Upload size={12} /> Import 3D
+          </button>
         </div>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".glb,.gltf,.obj,.fbx"
+          multiple
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            handleModelFiles(e.target.files);
+            e.target.value = '';
+          }}
+        />
       </div>
 
       <div className="divider" />
@@ -1112,6 +1793,11 @@ export const ModelerWorkspace: React.FC = () => {
             >
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {obj.name}
+                {obj.modifiers.length > 0 && (
+                  <span style={{ color: 'var(--text-muted)', fontSize: 10, marginLeft: 5 }}>
+                    [{obj.modifiers.length}m]
+                  </span>
+                )}
               </span>
               <div style={{ display: 'flex', gap: 3 }}>
                 <button
@@ -1153,12 +1839,63 @@ export const ModelerWorkspace: React.FC = () => {
       <div className="divider" />
 
       <div>
+        <div className="section-title">Snapping & Grid</div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+          <div className="field-row">
+            <label>Grid / Angle Snap</label>
+            <input
+              type="checkbox"
+              checked={gridSnapEnabled}
+              onChange={(e) => setGridSnapEnabled(e.target.checked)}
+            />
+          </div>
+          <div className="field-row">
+            <label>Grid Step</label>
+            <select
+              style={{ width: 95 }}
+              value={gridSnapStep}
+              onChange={(e) => setGridSnapStep(Number(e.target.value))}
+            >
+              <option value={0.1}>0.10</option>
+              <option value={0.25}>0.25</option>
+              <option value={0.5}>0.50</option>
+              <option value={1}>1.00</option>
+            </select>
+          </div>
+          <div className="field-row">
+            <label>Angle Step</label>
+            <select
+              style={{ width: 95 }}
+              value={angleSnapDegrees}
+              onChange={(e) => setAngleSnapDegrees(Number(e.target.value))}
+            >
+              <option value={5}>5°</option>
+              <option value={15}>15°</option>
+              <option value={30}>30°</option>
+              <option value={45}>45°</option>
+              <option value={90}>90°</option>
+            </select>
+          </div>
+          <div className="field-row">
+            <label>Vertex Snap</label>
+            <input
+              type="checkbox"
+              checked={vertexSnapEnabled}
+              onChange={(e) => setVertexSnapEnabled(e.target.checked)}
+            />
+          </div>
+        </div>
+      </div>
+
+      <div className="divider" />
+
+      <div>
         <div className="section-title">Lighting Studio</div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div className="field-row">
             <label>Preset</label>
             <select
-              style={{ width: 135 }}
+              style={{ width: 130 }}
               value={lightingPreset}
               onChange={(e) => setLightingPreset(e.target.value as LightingPresetId)}
             >
@@ -1170,7 +1907,7 @@ export const ModelerWorkspace: React.FC = () => {
             </select>
           </div>
           <div className="field-row">
-            <label>Key Light ({lightIntensity.toFixed(2)})</label>
+            <label>Key ({lightIntensity.toFixed(2)})</label>
             <input
               type="range"
               min={0}
@@ -1215,10 +1952,23 @@ export const ModelerWorkspace: React.FC = () => {
     </>
   );
 
+  // --- Center Viewport ---
   const centerContent = (
-    <section className="viewport-wrap">
+    <section
+      className="viewport-wrap"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragOver(false);
+        handleModelFiles(e.dataTransfer.files);
+      }}
+    >
       <div className="viewport-toolbar">
-        {/* Mode Switcher */}
+        {/* Main Mode + Edit Sub-modes */}
         <div className="toolbar-group">
           <button
             className={`btn sm ${editorMode === 'object' ? 'primary' : ''}`}
@@ -1230,20 +1980,54 @@ export const ModelerWorkspace: React.FC = () => {
           <button
             className={`btn sm ${editorMode === 'edit' ? 'primary' : ''}`}
             onClick={() => setEditorMode('edit')}
-            title="Polygon Edit Mode (2)"
+            title="Edit Mesh Mode (2)"
           >
-            <Pentagon size={13} /> Edit Mesh
+            <Pentagon size={13} /> Edit
           </button>
           <button
             className={`btn sm ${editorMode === 'paint' ? 'primary' : ''}`}
             onClick={() => setEditorMode('paint')}
             title="3D Face Paint Mode (3)"
           >
-            <Paintbrush size={13} /> Face Paint
+            <Paintbrush size={13} /> Paint
           </button>
+
+          {editorMode === 'edit' && (
+            <>
+              <span style={{ width: 1, height: 18, background: 'var(--border)', margin: '0 2px' }} />
+              <button
+                className={`btn sm ${editSubMode === 'vertex' ? 'active' : ''}`}
+                onClick={() => setEditSubMode('vertex')}
+                title="Vertex Selection"
+              >
+                <Dot size={15} /> Vert
+              </button>
+              <button
+                className={`btn sm ${editSubMode === 'edge' ? 'active' : ''}`}
+                onClick={() => setEditSubMode('edge')}
+                title="Edge Selection (Alt+Click = Loop)"
+              >
+                <Minus size={13} /> Edge
+              </button>
+              <button
+                className={`btn sm ${editSubMode === 'face' ? 'active' : ''}`}
+                onClick={() => setEditSubMode('face')}
+                title="Face Selection"
+              >
+                <SquareDashed size={12} /> Face
+              </button>
+              <button
+                className={`btn sm ${boxSelectActive ? 'primary' : ''}`}
+                onClick={() => setBoxSelectActive(!boxSelectActive)}
+                title="Box / Marquee Select (B)"
+              >
+                <BoxSelect size={13} />
+              </button>
+            </>
+          )}
         </div>
 
-        {/* Transform / Undo / Viewport toggles */}
+        {/* Transform / Snapping / Lighting */}
         <div className="toolbar-group">
           {editorMode === 'object' && (
             <>
@@ -1270,11 +2054,32 @@ export const ModelerWorkspace: React.FC = () => {
               </button>
             </>
           )}
+
+          <button
+            className={`btn sm ${transformSpace === 'local' ? 'active' : ''}`}
+            onClick={() => setTransformSpace(transformSpace === 'world' ? 'local' : 'world')}
+            title="Toggle World / Local Transform Space"
+          >
+            <Globe size={12} /> {transformSpace === 'world' ? 'World' : 'Local'}
+          </button>
+
+          <button
+            className={`btn sm ${gridSnapEnabled || vertexSnapEnabled ? 'active' : ''}`}
+            onClick={() => setGridSnapEnabled(!gridSnapEnabled)}
+            title="Toggle Grid Snapping"
+          >
+            <Magnet size={13} />
+          </button>
+
           <button
             className="btn sm"
             disabled={undoStack.length === 0}
             onClick={undo}
-            title="Undo (Ctrl+Z)"
+            title={
+              undoStack.length > 0
+                ? `Undo: ${undoStack[undoStack.length - 1].label} (Ctrl+Z)`
+                : 'Undo (Ctrl+Z)'
+            }
           >
             <Undo2 size={13} />
           </button>
@@ -1286,16 +2091,18 @@ export const ModelerWorkspace: React.FC = () => {
           >
             <Redo2 size={13} />
           </button>
+
           <button className={`btn sm ${showGrid ? 'active' : ''}`} onClick={toggleGrid} title="Grid">
             <Grid3x3 size={13} />
           </button>
           <button className={`btn sm ${showAxes ? 'active' : ''}`} onClick={toggleAxes} title="Axes">
             <Compass size={13} />
           </button>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 4, paddingLeft: 4 }}>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, paddingLeft: 3 }}>
             <Sun size={13} style={{ color: 'var(--text-muted)' }} />
             <select
-              style={{ width: 108, padding: '3px 5px', fontSize: 11 }}
+              style={{ width: 98, padding: '3px 5px', fontSize: 11 }}
               value={lightingPreset}
               onChange={(e) => setLightingPreset(e.target.value as LightingPresetId)}
               title="Lighting Preset"
@@ -1310,21 +2117,44 @@ export const ModelerWorkspace: React.FC = () => {
         </div>
       </div>
 
+      {/* Marquee Box Overlay */}
+      {marqueeRect && (
+        <div
+          className="marquee-box"
+          style={{
+            left: marqueeRect.left,
+            top: marqueeRect.top,
+            width: marqueeRect.width,
+            height: marqueeRect.height,
+          }}
+        />
+      )}
+
+      {/* Drag & Drop 3D File Overlay */}
+      {dragOver && <div className="drop-overlay">Drop .GLB / .GLTF / .OBJ / .FBX to import into scene</div>}
+
       {/* Bottom HUD Stats */}
-      {selectedObj && selectedMeshStats && (
+      {selectedObj && selectedEvaluatedStats && (
         <div className="viewport-hud">
           <span>
             Mesh: <strong>{selectedObj.name}</strong>
           </span>
           <span>
-            Tris: <strong>{selectedMeshStats.triangles}</strong>
+            Tris: <strong>{selectedEvaluatedStats.triangles}</strong>
           </span>
           <span>
-            Verts: <strong>{selectedMeshStats.vertices}</strong>
+            Verts: <strong>{selectedEvaluatedStats.vertices}</strong>
           </span>
-          {selectedFaceIndices.length > 0 && (
+          {editorMode === 'edit' && (
             <span>
-              Selected Faces: <strong>{selectedFaceIndices.length}</strong>
+              Sel:{' '}
+              <strong>
+                {editSubMode === 'vertex'
+                  ? `${selectedVertexKeys.length}v`
+                  : editSubMode === 'edge'
+                    ? `${selectedEdgeKeys.length}e`
+                    : `${selectedFaceIndices.length}f`}
+              </strong>
             </span>
           )}
         </div>
@@ -1335,12 +2165,13 @@ export const ModelerWorkspace: React.FC = () => {
         style={{
           width: '100%',
           height: '100%',
-          cursor: editorMode === 'paint' ? 'crosshair' : 'default',
+          cursor: boxSelectActive || editorMode === 'paint' ? 'crosshair' : 'default',
         }}
       />
     </section>
   );
 
+  // --- Right Panel: Inspector ---
   const rightContent = !selectedObj ? (
     <div style={{ color: 'var(--text-muted)' }}>Select an object in the viewport or outliner.</div>
   ) : (
@@ -1354,133 +2185,155 @@ export const ModelerWorkspace: React.FC = () => {
         />
       </div>
 
-      {/* EDIT MESH TOOLS (shown prominently in Edit Mode, or always accessible) */}
+      {/* EDIT MESH TOOLS */}
       {editorMode === 'edit' && (
-        <>
-          <div className="card" style={{ padding: 10 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span className="section-title" style={{ margin: 0 }}>
-                Polygon Modeling
-              </span>
-              <span className="badge-pill">{selectedMeshStats?.triangles ?? 0} tris</span>
-            </div>
+        <div className="card" style={{ padding: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span className="section-title" style={{ margin: 0 }}>
+              Edit {editSubMode.toUpperCase()} Toolkit
+            </span>
+            <span className="badge-pill">{selectedEvaluatedStats?.triangles ?? 0} tris</span>
+          </div>
 
+          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+            {editSubMode === 'vertex' && 'Click or Box Select [B] vertices, drag gizmo to reshape.'}
+            {editSubMode === 'edge' && 'Click edge or Alt+Click for Edge Loop. Drag gizmo to move.'}
+            {editSubMode === 'face' && 'Click face (Shift+Click multi) or Box Select [B].'}
+          </div>
+
+          {editSubMode === 'face' && (
             <div className="field-row">
-              <label>Select Coplanar Quad</label>
+              <label>Coplanar Quad Select</label>
               <input
                 type="checkbox"
                 checked={selectCoplanarFaces}
                 onChange={(e) => setSelectCoplanarFaces(e.target.checked)}
               />
             </div>
+          )}
 
-            <div className="field-row">
-              <label>Base Segments ({selectedObj.segments})</label>
-              <input
-                type="range"
-                min={1}
-                max={12}
-                step={1}
-                value={selectedObj.segments}
-                onChange={(e) => setObjectSegments(selectedObj.id, Number(e.target.value))}
-              />
-            </div>
+          <div className="field-row">
+            <label>Base Segments ({selectedObj.segments})</label>
+            <input
+              type="range"
+              min={1}
+              max={12}
+              step={1}
+              value={selectedObj.segments}
+              onChange={(e) => setObjectSegments(selectedObj.id, Number(e.target.value))}
+            />
+          </div>
 
-            <div className="tool-grid">
-              <button className="btn sm" onClick={handleSubdivide} title="Subdivide selected faces or whole mesh (4x)">
-                <Layers size={12} /> Subdivide ×4
-              </button>
-              <button className="btn sm" onClick={handleSimplify} title="Reduce polygon count">
-                Simplify −
-              </button>
-            </div>
-
-            <div className="divider" />
-
-            <div className="field-row">
-              <label>Extrude Depth ({extrudeDepth.toFixed(2)})</label>
-              <input
-                type="range"
-                min={0.05}
-                max={1.5}
-                step={0.05}
-                value={extrudeDepth}
-                onChange={(e) => setExtrudeDepth(Number(e.target.value))}
-              />
-            </div>
-            <div className="tool-grid">
-              <button className="btn sm primary" onClick={() => handleExtrude(1)}>
-                <ArrowUpFromLine size={12} /> Extrude +
-              </button>
-              <button className="btn sm primary" onClick={() => handleExtrude(-1)}>
-                <ArrowDownToLine size={12} /> Indent −
-              </button>
-            </div>
-
-            <div className="field-row">
-              <label>Inset / Hole ({Math.round(insetRatio * 100)}%)</label>
-              <input
-                type="range"
-                min={0.1}
-                max={0.75}
-                step={0.05}
-                value={insetRatio}
-                onChange={(e) => setInsetRatio(Number(e.target.value))}
-              />
-            </div>
-            <div className="tool-grid">
-              <button className="btn sm" onClick={handleInset}>
-                <SquareDashed size={12} /> Inset
-              </button>
-              <button className="btn sm danger" onClick={handlePunchHole}>
-                Punch Hole
-              </button>
-              <button className="btn sm" onClick={() => handleScaleFace(0.8)}>
-                Taper −
-              </button>
-              <button className="btn sm" onClick={() => handleScaleFace(1.25)}>
-                Flare +
-              </button>
-            </div>
-
-            <button className="btn sm danger" onClick={handleDeleteFaces}>
-              <Trash2 size={12} /> Delete Selected Face(s)
+          <div className="tool-grid">
+            <button className="btn sm" onClick={handleSubdivide}>
+              <Layers size={12} /> Subdivide ×4
             </button>
+            <button className="btn sm" onClick={handleSimplify}>
+              Simplify −
+            </button>
+            <button className="btn sm" onClick={handleMergeVertices}>
+              <GitMerge size={12} /> Merge Center
+            </button>
+            <button className="btn sm danger" onClick={handleDeleteSelection}>
+              <Trash2 size={12} /> Delete Sel
+            </button>
+          </div>
 
-            <div className="divider" />
-            <div className="section-title" style={{ margin: 0 }}>
-              Knife / Plane Slice
+          {editSubMode === 'edge' && (
+            <div className="tool-grid">
+              <button className="btn sm primary" onClick={handleLoopSelect}>
+                Loop Select
+              </button>
+              <button className="btn sm primary" onClick={handleLoopCut}>
+                <Scissors size={12} /> Loop Cut
+              </button>
             </div>
-            <div className="field-row">
-              <label>Axis / Offset</label>
-              <div style={{ display: 'flex', gap: 5, width: 145 }}>
-                <select
-                  style={{ width: 55 }}
-                  value={sliceAxis}
-                  onChange={(e) => setSliceAxis(e.target.value as 'x' | 'y' | 'z')}
-                >
-                  <option value="x">X</option>
-                  <option value="y">Y</option>
-                  <option value="z">Z</option>
-                </select>
+          )}
+
+          {editSubMode === 'face' && (
+            <>
+              <div className="divider" />
+              <div className="field-row">
+                <label>Depth ({extrudeDepth.toFixed(2)})</label>
                 <input
-                  type="number"
-                  step={0.1}
-                  value={sliceOffset}
-                  onChange={(e) => setSliceOffset(Number(e.target.value) || 0)}
+                  type="range"
+                  min={0.05}
+                  max={1.5}
+                  step={0.05}
+                  value={extrudeDepth}
+                  onChange={(e) => setExtrudeDepth(Number(e.target.value))}
                 />
               </div>
-            </div>
-            <div className="tool-grid">
-              <button className="btn sm" onClick={() => handleSlice(false)}>
-                <Scissors size={12} /> Bisect Cut
-              </button>
-              <button className="btn sm danger" onClick={() => handleSlice(true)}>
-                <Scissors size={12} /> Trim Half
-              </button>
+              <div className="tool-grid">
+                <button className="btn sm primary" onClick={() => handleExtrude(1)}>
+                  <ArrowUpFromLine size={12} /> Extrude +
+                </button>
+                <button className="btn sm primary" onClick={() => handleExtrude(-1)}>
+                  <ArrowDownToLine size={12} /> Indent −
+                </button>
+              </div>
+
+              <div className="field-row">
+                <label>Inset / Bevel ({Math.round(insetRatio * 100)}%)</label>
+                <input
+                  type="range"
+                  min={0.1}
+                  max={0.75}
+                  step={0.05}
+                  value={insetRatio}
+                  onChange={(e) => setInsetRatio(Number(e.target.value))}
+                />
+              </div>
+              <div className="tool-grid">
+                <button className="btn sm" onClick={handleInset}>
+                  <SquareDashed size={12} /> Inset
+                </button>
+                <button className="btn sm" onClick={handleBevel}>
+                  Bevel
+                </button>
+                <button className="btn sm" onClick={() => handleScaleFace(0.8)}>
+                  Taper −
+                </button>
+                <button className="btn sm danger" onClick={handlePunchHole}>
+                  Punch Hole
+                </button>
+              </div>
+            </>
+          )}
+
+          <div className="divider" />
+          <div className="section-title" style={{ margin: 0 }}>
+            Knife / Loop Cut Plane
+          </div>
+          <div className="field-row">
+            <label>Axis / Offset</label>
+            <div style={{ display: 'flex', gap: 5, width: 145 }}>
+              <select
+                style={{ width: 55 }}
+                value={sliceAxis}
+                onChange={(e) => setSliceAxis(e.target.value as 'x' | 'y' | 'z')}
+              >
+                <option value="x">X</option>
+                <option value="y">Y</option>
+                <option value="z">Z</option>
+              </select>
+              <input
+                type="number"
+                step={0.1}
+                value={sliceOffset}
+                onChange={(e) => setSliceOffset(Number(e.target.value) || 0)}
+              />
             </div>
           </div>
-        </>
+          <div className="tool-grid">
+            <button className="btn sm" onClick={() => handleSlice(false)}>
+              <Scissors size={12} /> Loop / Bisect
+            </button>
+            <button className="btn sm danger" onClick={() => handleSlice(true)}>
+              <Scissors size={12} /> Trim Half
+            </button>
+          </div>
+        </div>
       )}
 
       {/* 3D FACE PAINT TOOLS */}
@@ -1541,6 +2394,9 @@ export const ModelerWorkspace: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* NON-DESTRUCTIVE MODIFIER STACK */}
+      <ModifierStackPanel object={selectedObj} />
 
       {/* Transform Controls */}
       <div>
@@ -1745,7 +2601,7 @@ export const ModelerWorkspace: React.FC = () => {
 
   return (
     <ResizableLayout
-      leftTitle="Scene & Lights"
+      leftTitle="Scene & Tools"
       leftContent={leftContent}
       centerContent={centerContent}
       rightTitle="Inspector"

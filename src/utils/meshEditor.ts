@@ -637,3 +637,340 @@ export function simplifyMesh(data: EditableMeshData, gridCellSize = 0.22): Edita
   if (positions.length === 0) return data;
   return { positions, uvs };
 }
+
+// --- Stage 1: Vertex / Edge / Loop Select / Bevel / Merge / Loop Cut / Transform ---
+
+export interface UniqueVertex {
+  key: string;
+  position: THREE.Vector3;
+}
+
+export interface UniqueEdge {
+  key: string;
+  keyA: string;
+  keyB: string;
+  a: THREE.Vector3;
+  b: THREE.Vector3;
+}
+
+export function extractUniqueVertices(data: EditableMeshData): UniqueVertex[] {
+  const map = new Map<string, THREE.Vector3>();
+  for (let i = 0; i < data.positions.length; i += 3) {
+    const v = new THREE.Vector3(data.positions[i], data.positions[i + 1], data.positions[i + 2]);
+    const k = posKey(v);
+    if (!map.has(k)) map.set(k, v);
+  }
+  return Array.from(map.entries()).map(([key, position]) => ({ key, position }));
+}
+
+export function extractUniqueEdges(data: EditableMeshData): UniqueEdge[] {
+  const map = new Map<string, UniqueEdge>();
+  const triCount = Math.floor(data.positions.length / 9);
+  for (let i = 0; i < triCount; i++) {
+    const [a, b, c] = getTriVerts(data, i);
+    const pairs: [THREE.Vector3, THREE.Vector3][] = [
+      [a, b],
+      [b, c],
+      [c, a],
+    ];
+    for (const [p, q] of pairs) {
+      const kp = posKey(p);
+      const kq = posKey(q);
+      if (kp === kq) continue;
+      const ek = edgeKey(kp, kq);
+      if (!map.has(ek)) {
+        map.set(ek, { key: ek, keyA: kp, keyB: kq, a: p.clone(), b: q.clone() });
+      }
+    }
+  }
+  return Array.from(map.values());
+}
+
+/**
+ * Traces an edge loop starting from `seedEdgeKey` by stepping through shared vertices
+ * and choosing the outgoing edge most aligned with the current edge direction.
+ */
+export function getEdgeLoop(data: EditableMeshData, seedEdgeKey: string): string[] {
+  const edges = extractUniqueEdges(data);
+  const byKey = new Map(edges.map((e) => [e.key, e]));
+  const seed = byKey.get(seedEdgeKey);
+  if (!seed) return [];
+
+  const vertToEdges = new Map<string, UniqueEdge[]>();
+  for (const e of edges) {
+    if (!vertToEdges.has(e.keyA)) vertToEdges.set(e.keyA, []);
+    if (!vertToEdges.has(e.keyB)) vertToEdges.set(e.keyB, []);
+    vertToEdges.get(e.keyA)!.push(e);
+    vertToEdges.get(e.keyB)!.push(e);
+  }
+
+  const visited = new Set<string>([seed.key]);
+
+  const walk = (startVertKey: string, initialDir: THREE.Vector3) => {
+    let curVertKey = startVertKey;
+    let curDir = initialDir.clone().normalize();
+
+    for (let step = 0; step < 64; step++) {
+      const incident = vertToEdges.get(curVertKey) ?? [];
+      let best: { edge: UniqueEdge; nextVert: string; dir: THREE.Vector3; score: number } | null = null;
+
+      for (const e of incident) {
+        if (visited.has(e.key)) continue;
+        const fromA = e.keyA === curVertKey;
+        const pStart = fromA ? e.a : e.b;
+        const pEnd = fromA ? e.b : e.a;
+        const nextVert = fromA ? e.keyB : e.keyA;
+        const dir = new THREE.Vector3().subVectors(pEnd, pStart).normalize();
+        const score = dir.dot(curDir);
+        if (score > 0.72 && (!best || score > best.score)) {
+          best = { edge: e, nextVert, dir, score };
+        }
+      }
+
+      if (!best) break;
+      visited.add(best.edge.key);
+      curVertKey = best.nextVert;
+      curDir = best.dir;
+    }
+  };
+
+  const dirAB = new THREE.Vector3().subVectors(seed.b, seed.a).normalize();
+  walk(seed.keyB, dirAB);
+  walk(seed.keyA, dirAB.clone().negate());
+
+  return Array.from(visited);
+}
+
+/**
+ * Collects all unique vertex keys belonging to the current sub-element selection.
+ */
+export function collectSelectedVertexKeys(
+  data: EditableMeshData,
+  subMode: 'vertex' | 'edge' | 'face',
+  vertexKeys: string[],
+  edgeKeys: string[],
+  faceIndices: number[]
+): Set<string> {
+  const result = new Set<string>();
+  if (subMode === 'vertex') {
+    for (const k of vertexKeys) result.add(k);
+    return result;
+  }
+  if (subMode === 'edge') {
+    for (const ek of edgeKeys) {
+      const [a, b] = ek.split('|');
+      if (a) result.add(a);
+      if (b) result.add(b);
+    }
+    return result;
+  }
+  const triCount = Math.floor(data.positions.length / 9);
+  for (const idx of faceIndices) {
+    if (idx < 0 || idx >= triCount) continue;
+    const [a, b, c] = getTriVerts(data, idx);
+    result.add(posKey(a));
+    result.add(posKey(b));
+    result.add(posKey(c));
+  }
+  return result;
+}
+
+export function getSelectionCentroid(
+  data: EditableMeshData,
+  selectedVertexKeys: Set<string>
+): THREE.Vector3 | null {
+  if (selectedVertexKeys.size === 0) return null;
+  const unique = extractUniqueVertices(data);
+  const center = new THREE.Vector3();
+  let count = 0;
+  for (const v of unique) {
+    if (selectedVertexKeys.has(v.key)) {
+      center.add(v.position);
+      count++;
+    }
+  }
+  return count > 0 ? center.divideScalar(count) : null;
+}
+
+/**
+ * Translates all vertices matching `vertexKeys` by `delta` (in mesh local space)
+ * and returns the updated mesh plus the remapped vertex keys.
+ */
+export function translateVertices(
+  data: EditableMeshData,
+  vertexKeys: Set<string>,
+  delta: THREE.Vector3
+): { mesh: EditableMeshData; nextVertexKeys: string[]; nextEdgeKeys: string[] } {
+  if (vertexKeys.size === 0) {
+    return { mesh: data, nextVertexKeys: Array.from(vertexKeys), nextEdgeKeys: [] };
+  }
+
+  const nextPos = [...data.positions];
+  const remap = new Map<string, string>();
+
+  for (let i = 0; i < nextPos.length; i += 3) {
+    const v = new THREE.Vector3(nextPos[i], nextPos[i + 1], nextPos[i + 2]);
+    const k = posKey(v);
+    if (vertexKeys.has(k)) {
+      v.add(delta);
+      nextPos[i] = v.x;
+      nextPos[i + 1] = v.y;
+      nextPos[i + 2] = v.z;
+      remap.set(k, posKey(v));
+    }
+  }
+
+  const nextVertexKeys = Array.from(new Set(Array.from(vertexKeys).map((k) => remap.get(k) ?? k)));
+  return {
+    mesh: { positions: nextPos, uvs: [...data.uvs] },
+    nextVertexKeys,
+    nextEdgeKeys: [],
+  };
+}
+
+/**
+ * Merges selected vertices into their average centroid and removes collapsed triangles.
+ */
+export function mergeVerticesAtCenter(
+  data: EditableMeshData,
+  vertexKeys: Set<string>
+): EditableMeshData {
+  if (vertexKeys.size < 2) return data;
+  const center = getSelectionCentroid(data, vertexKeys);
+  if (!center) return data;
+
+  const triCount = Math.floor(data.positions.length / 9);
+  const positions: number[] = [];
+  const uvs: number[] = [];
+
+  for (let i = 0; i < triCount; i++) {
+    const [a, b, c] = getTriVerts(data, i);
+    const [uva, uvb, uvc] = getTriUVs(data, i);
+    const na = vertexKeys.has(posKey(a)) ? center.clone() : a;
+    const nb = vertexKeys.has(posKey(b)) ? center.clone() : b;
+    const nc = vertexKeys.has(posKey(c)) ? center.clone() : c;
+
+    const area2 = new THREE.Vector3()
+      .crossVectors(nb.clone().sub(na), nc.clone().sub(na))
+      .lengthSq();
+    if (area2 < 1e-8) continue;
+
+    pushTri(positions, uvs, na, nb, nc, uva, uvb, uvc);
+  }
+
+  return positions.length > 0 ? { positions, uvs } : data;
+}
+
+/**
+ * Removes all triangles touching any vertex in `vertexKeys`.
+ */
+export function deleteVertices(
+  data: EditableMeshData,
+  vertexKeys: Set<string>
+): EditableMeshData {
+  if (vertexKeys.size === 0) return data;
+  const triCount = Math.floor(data.positions.length / 9);
+  const positions: number[] = [];
+  const uvs: number[] = [];
+
+  for (let i = 0; i < triCount; i++) {
+    const [a, b, c] = getTriVerts(data, i);
+    const [uva, uvb, uvc] = getTriUVs(data, i);
+    if (vertexKeys.has(posKey(a)) || vertexKeys.has(posKey(b)) || vertexKeys.has(posKey(c))) {
+      continue;
+    }
+    pushTri(positions, uvs, a, b, c, uva, uvb, uvc);
+  }
+
+  return positions.length > 0 ? { positions, uvs } : data;
+}
+
+/**
+ * Bevels selected faces (extrudes slightly + tapers/insets to create a crisp chamfered bevel).
+ */
+export function bevelFaces(
+  data: EditableMeshData,
+  faceIndices: number[],
+  width = 0.2,
+  height = 0.12
+): { mesh: EditableMeshData; newSelection: number[] } {
+  const { mesh: extruded, newSelection } = extrudeFaces(data, faceIndices, height);
+  const scaled = scaleFaces(extruded, newSelection, Math.max(0.2, 1 - width));
+  return { mesh: scaled, newSelection };
+}
+
+/**
+ * Arbitrary plane slice (used for Loop Cut perpendicular to any selected edge).
+ */
+export function sliceMeshByArbitraryPlane(
+  data: EditableMeshData,
+  planeNormal: THREE.Vector3,
+  planePoint: THREE.Vector3
+): EditableMeshData {
+  const n = planeNormal.clone().normalize();
+  const triCount = Math.floor(data.positions.length / 9);
+  const positions: number[] = [];
+  const uvs: number[] = [];
+
+  const signedDist = (v: THREE.Vector3) => v.clone().sub(planePoint).dot(n);
+
+  const lerpVert = (
+    v1: THREE.Vector3,
+    uv1: THREE.Vector2,
+    d1: number,
+    v2: THREE.Vector3,
+    uv2: THREE.Vector2,
+    d2: number
+  ) => {
+    const t = d1 / (d1 - d2);
+    return {
+      v: v1.clone().lerp(v2, t),
+      uv: uv1.clone().lerp(uv2, t),
+    };
+  };
+
+  for (let i = 0; i < triCount; i++) {
+    const verts = getTriVerts(data, i);
+    const triUvs = getTriUVs(data, i);
+    const dists = verts.map(signedDist);
+
+    const posIdx: number[] = [];
+    const negIdx: number[] = [];
+    for (let k = 0; k < 3; k++) {
+      if (dists[k] >= 0) posIdx.push(k);
+      else negIdx.push(k);
+    }
+
+    if (posIdx.length === 0 || negIdx.length === 0) {
+      pushTri(positions, uvs, verts[0], verts[1], verts[2], triUvs[0], triUvs[1], triUvs[2]);
+      continue;
+    }
+
+    const loneOnPos = posIdx.length === 1;
+    const i0 = loneOnPos ? posIdx[0] : negIdx[0];
+    const i1 = (i0 + 1) % 3;
+    const i2 = (i0 + 2) % 3;
+
+    const p01 = lerpVert(verts[i0], triUvs[i0], dists[i0], verts[i1], triUvs[i1], dists[i1]);
+    const p02 = lerpVert(verts[i0], triUvs[i0], dists[i0], verts[i2], triUvs[i2], dists[i2]);
+
+    pushTri(positions, uvs, verts[i0], p01.v, p02.v, triUvs[i0], p01.uv, p02.uv);
+    pushTri(positions, uvs, p01.v, verts[i1], verts[i2], p01.uv, triUvs[i1], triUvs[2]);
+    pushTri(positions, uvs, p01.v, verts[i2], p02.v, p01.uv, triUvs[2], p02.uv);
+  }
+
+  return { positions, uvs };
+}
+
+/**
+ * Loop Cut perpendicular to the midpoint of a selected edge.
+ */
+export function loopCutAtEdge(data: EditableMeshData, edgeKeyStr: string): EditableMeshData {
+  const edge = extractUniqueEdges(data).find((e) => e.key === edgeKeyStr);
+  if (!edge) return data;
+  const dir = new THREE.Vector3().subVectors(edge.b, edge.a);
+  if (dir.lengthSq() < 1e-8) return data;
+  const mid = edge.a.clone().add(edge.b).multiplyScalar(0.5);
+  return sliceMeshByArbitraryPlane(data, dir.normalize(), mid);
+}
+

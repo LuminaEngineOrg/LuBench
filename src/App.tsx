@@ -1,5 +1,5 @@
 import React, { useEffect } from 'react';
-import { Box, Image as ImageIcon, Moon, Package, Sparkles, Sun } from 'lucide-react';
+import { Box, Image as ImageIcon, Moon, Package, Redo2, Sparkles, Sun, Undo2 } from 'lucide-react';
 import { useStudioStore, type StudioTab } from './store/useStudioStore';
 import { ModelerWorkspace } from './modules/modeler/ModelerWorkspace';
 import { TextureWorkspace } from './modules/textures/TextureWorkspace';
@@ -23,11 +23,31 @@ export const App: React.FC = () => {
     setProjectName,
     statusMessage,
     objects,
+    undoStack,
+    redoStack,
+    undo,
+    redo,
   } = useStudioStore();
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
+
+  // Global Studio Undo/Redo across non-Modeler tabs (Modeler handles its own when mounted)
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (useStudioStore.getState().activeTab === 'modeler') return;
+      const target = ev.target as HTMLElement | null;
+      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+      if ((ev.ctrlKey || ev.metaKey) && ev.code === 'KeyZ') {
+        ev.preventDefault();
+        if (ev.shiftKey) useStudioStore.getState().redo();
+        else useStudioStore.getState().undo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   return (
     <div className="studio-shell">
@@ -59,6 +79,30 @@ export const App: React.FC = () => {
         <div className="topbar-right">
           <button
             className="btn sm"
+            disabled={undoStack.length === 0}
+            onClick={undo}
+            title={
+              undoStack.length > 0
+                ? `Undo: ${undoStack[undoStack.length - 1].label} (Ctrl+Z)`
+                : 'Undo (Ctrl+Z)'
+            }
+          >
+            <Undo2 size={13} />
+          </button>
+          <button
+            className="btn sm"
+            disabled={redoStack.length === 0}
+            onClick={redo}
+            title={
+              redoStack.length > 0
+                ? `Redo: ${redoStack[redoStack.length - 1].label} (Ctrl+Shift+Z)`
+                : 'Redo (Ctrl+Shift+Z)'
+            }
+          >
+            <Redo2 size={13} />
+          </button>
+          <button
+            className="btn sm"
             onClick={toggleTheme}
             title={`Switch to ${theme === 'dark' ? 'Light' : 'Dark'} theme`}
           >
@@ -79,7 +123,7 @@ export const App: React.FC = () => {
       <footer className="statusbar">
         <span>{statusMessage}</span>
         <span>
-          Objects: {objects.length} • Fly: [RMB + WASD/Q/E/Shift] • Focus: [F] • Modes: [1/2/3] • [G/R/S]
+          Objects: {objects.length} • Fly: [RMB + WASD/Q/E/Shift] • Focus: [F] • Box Select: [B] • Modes: [1/2/3]
         </span>
       </footer>
     </div>

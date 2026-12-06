@@ -9,12 +9,20 @@ import {
   createEditableMeshFromPrimitive,
   type EditableMeshData,
 } from '../utils/meshEditor';
+import {
+  evaluateModifierStack,
+  type MeshModifier,
+  type ModifierType,
+} from '../utils/modifiers';
+import type { ImportedMeshEntry } from '../utils/importers';
 
 export type StudioTab = 'modeler' | 'textures' | 'shaders' | 'assets';
 export type StudioTheme = 'dark' | 'light';
 export type EditorMode = 'object' | 'edit' | 'paint';
+export type EditSubMode = 'vertex' | 'edge' | 'face';
 export type PrimitiveType = 'box' | 'sphere' | 'cylinder' | 'cone' | 'torus' | 'plane' | 'icosahedron';
 export type TransformMode = 'translate' | 'rotate' | 'scale';
+export type TransformSpace = 'world' | 'local';
 export type ColliderType = 'none' | 'box' | 'sphere';
 export type LightingPresetId = 'studio' | 'daylight' | 'sunset' | 'cyber' | 'noir' | 'flat';
 
@@ -48,6 +56,7 @@ export interface SceneObject {
   primitive: PrimitiveType;
   segments: number;
   customMesh: EditableMeshData | null;
+  modifiers: MeshModifier[];
   visible: boolean;
   position: Vec3Tuple;
   rotation: Vec3Tuple;
@@ -86,6 +95,13 @@ export interface ShaderAsset {
   uniforms: ShaderUniformsState;
 }
 
+export interface HistoryEntry {
+  label: string;
+  objects: SceneObject[];
+  textures: TextureAsset[];
+  shaders: ShaderAsset[];
+}
+
 interface StudioState {
   activeTab: StudioTab;
   theme: StudioTheme;
@@ -99,18 +115,29 @@ interface StudioState {
 
   // Scene & editor modes
   objects: SceneObject[];
-  undoStack: SceneObject[][];
-  redoStack: SceneObject[][];
+  undoStack: HistoryEntry[];
+  redoStack: HistoryEntry[];
   selectedObjectId: string | null;
   editorMode: EditorMode;
+  editSubMode: EditSubMode;
   transformMode: TransformMode;
+  transformSpace: TransformSpace;
   showGrid: boolean;
   showAxes: boolean;
   statusMessage: string;
 
-  // Edit mode selection
+  // Edit mode sub-element selections
+  selectedVertexKeys: string[];
+  selectedEdgeKeys: string[];
   selectedFaceIndices: number[];
   selectCoplanarFaces: boolean;
+  boxSelectActive: boolean;
+
+  // Snapping
+  gridSnapEnabled: boolean;
+  gridSnapStep: number;
+  angleSnapDegrees: number;
+  vertexSnapEnabled: boolean;
 
   // 3D Face Paint state
   paintColor: string;
@@ -143,13 +170,24 @@ interface StudioState {
   toggleRightPanel: () => void;
 
   setEditorMode: (mode: EditorMode) => void;
+  setEditSubMode: (sub: EditSubMode) => void;
   setTransformMode: (mode: TransformMode) => void;
+  setTransformSpace: (space: TransformSpace) => void;
   toggleGrid: () => void;
   toggleAxes: () => void;
   setStatusMessage: (msg: string) => void;
 
+  setSelectedVertexKeys: (keys: string[]) => void;
+  setSelectedEdgeKeys: (keys: string[]) => void;
   setSelectedFaceIndices: (indices: number[]) => void;
+  clearSubSelection: () => void;
   setSelectCoplanarFaces: (v: boolean) => void;
+  setBoxSelectActive: (v: boolean) => void;
+
+  setGridSnapEnabled: (v: boolean) => void;
+  setGridSnapStep: (step: number) => void;
+  setAngleSnapDegrees: (deg: number) => void;
+  setVertexSnapEnabled: (v: boolean) => void;
 
   setPaintColor: (c: string) => void;
   setPaintSize: (s: number) => void;
@@ -162,24 +200,43 @@ interface StudioState {
   setLightAngle: (v: number) => void;
   setShadowsEnabled: (v: boolean) => void;
 
-  pushUndoSnapshot: () => void;
+  pushUndoSnapshot: (label?: string) => void;
   undo: () => void;
   redo: () => void;
 
   selectObject: (id: string | null) => void;
   addObject: (primitive: PrimitiveType) => void;
+  importMeshes: (entries: ImportedMeshEntry[], sourceName: string) => void;
   duplicateObject: (id: string) => void;
   removeObject: (id: string) => void;
   updateObject: (id: string, patch: Partial<SceneObject>) => void;
-  updateObjectMesh: (id: string, mesh: EditableMeshData, newSelection?: number[], message?: string) => void;
+  updateObjectMesh: (
+    id: string,
+    mesh: EditableMeshData,
+    opts?: {
+      vertexKeys?: string[];
+      edgeKeys?: string[];
+      faceIndices?: number[];
+      message?: string;
+      skipHistory?: boolean;
+      historyLabel?: string;
+    }
+  ) => void;
   setObjectSegments: (id: string, segments: number) => void;
   updateObjectMaterial: (id: string, patch: Partial<ObjectMaterial>) => void;
   updateObjectCollider: (id: string, patch: Partial<ObjectCollider>) => void;
 
+  // Modifiers
+  addModifier: (objectId: string, type: ModifierType) => void;
+  updateModifier: (objectId: string, modId: string, patch: Record<string, unknown>) => void;
+  removeModifier: (objectId: string, modId: string) => void;
+  moveModifier: (objectId: string, modId: string, dir: -1 | 1) => void;
+  applyModifier: (objectId: string, modId: string) => void;
+
   selectTexture: (id: string) => void;
   addTexture: () => void;
   ensurePaintTextureForObject: (objectId: string) => TextureAsset | null;
-  updateTexture: (id: string, patch: Partial<TextureAsset>) => void;
+  updateTexture: (id: string, patch: Partial<TextureAsset>, recordHistory?: boolean) => void;
   applyTextureToSelected: (textureId: string) => void;
 
   selectShader: (id: string) => void;
@@ -215,17 +272,26 @@ function cloneObjectsSnapshot(objects: SceneObject[]): SceneObject[] {
     scale: { ...o.scale },
     material: { ...o.material },
     collider: { ...o.collider },
+    modifiers: o.modifiers.map((m) => ({ ...m })),
     customMesh: o.customMesh
       ? { positions: [...o.customMesh.positions], uvs: [...o.customMesh.uvs] }
       : null,
   }));
 }
 
-function createSolidTextureDataUrl(color: string, size = 512): {
-  albedoDataUrl: string;
-  normalDataUrl: string;
-  roughnessDataUrl: string;
-} {
+function cloneHistoryEntry(
+  label: string,
+  state: Pick<StudioState, 'objects' | 'textures' | 'shaders'>
+): HistoryEntry {
+  return {
+    label,
+    objects: cloneObjectsSnapshot(state.objects),
+    textures: state.textures.map((t) => ({ ...t })),
+    shaders: state.shaders.map((s) => ({ ...s, uniforms: { ...s.uniforms } })),
+  };
+}
+
+function createSolidTextureDataUrl(color: string, size = 512) {
   if (typeof document === 'undefined') {
     return { albedoDataUrl: '', normalDataUrl: '', roughnessDataUrl: '' };
   }
@@ -280,6 +346,7 @@ const initialObjects: SceneObject[] = [
     primitive: 'box',
     segments: 1,
     customMesh: createEditableMeshFromPrimitive('box', 1),
+    modifiers: [],
     visible: true,
     position: { x: 0, y: 0.75, z: 0 },
     rotation: { x: 0, y: 24, z: 0 },
@@ -304,6 +371,7 @@ const initialObjects: SceneObject[] = [
     primitive: 'sphere',
     segments: 3,
     customMesh: createEditableMeshFromPrimitive('sphere', 3),
+    modifiers: [],
     visible: true,
     position: { x: 2.4, y: 1.0, z: -0.6 },
     rotation: { x: 0, y: 0, z: 0 },
@@ -328,6 +396,7 @@ const initialObjects: SceneObject[] = [
     primitive: 'cylinder',
     segments: 3,
     customMesh: createEditableMeshFromPrimitive('cylinder', 3),
+    modifiers: [],
     visible: true,
     position: { x: 0, y: -0.15, z: 0 },
     rotation: { x: 0, y: 0, z: 0 },
@@ -353,8 +422,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   theme: initialTheme,
   projectName: 'LuminaAsset_01',
 
-  leftPanelWidth: 260,
-  rightPanelWidth: 300,
+  leftPanelWidth: 265,
+  rightPanelWidth: 310,
   leftPanelCollapsed: false,
   rightPanelCollapsed: false,
 
@@ -363,13 +432,23 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   redoStack: [],
   selectedObjectId: 'obj_1',
   editorMode: 'object',
+  editSubMode: 'face',
   transformMode: 'translate',
+  transformSpace: 'world',
   showGrid: true,
   showAxes: true,
-  statusMessage: 'Ready — Object / Edit / Face Paint modes available',
+  statusMessage: 'Ready — Stage 1 Full 3D Modeler active',
 
+  selectedVertexKeys: [],
+  selectedEdgeKeys: [],
   selectedFaceIndices: [],
   selectCoplanarFaces: true,
+  boxSelectActive: false,
+
+  gridSnapEnabled: false,
+  gridSnapStep: 0.25,
+  angleSnapDegrees: 15,
+  vertexSnapEnabled: false,
 
   paintColor: '#ff5277',
   paintSize: 16,
@@ -407,21 +486,51 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setEditorMode: (editorMode) =>
     set({
       editorMode,
+      boxSelectActive: false,
       statusMessage:
         editorMode === 'edit'
-          ? 'Edit Mode: click faces to Extrude, Indent, Inset, Slice, or Punch Hole'
+          ? 'Edit Mode: Vertex / Edge / Face selection • Box Select [B] • Loop Select [Alt+Click]'
           : editorMode === 'paint'
-            ? '3D Paint Mode: click/drag on mesh to paint directly on selected face'
-            : 'Object Mode: Move [G], Rotate [R], Scale [S]',
+            ? '3D Paint Mode: drag LMB on mesh to paint on selected face'
+            : 'Object Mode: Move [G], Rotate [R], Scale [S] • Fly [RMB+WASD]',
+    }),
+
+  setEditSubMode: (editSubMode) =>
+    set({
+      editSubMode,
+      selectedVertexKeys: [],
+      selectedEdgeKeys: [],
+      selectedFaceIndices: [],
+      statusMessage: `Edit Sub-mode: ${editSubMode.toUpperCase()}`,
     }),
 
   setTransformMode: (transformMode) => set({ transformMode }),
+  setTransformSpace: (transformSpace) =>
+    set({ transformSpace, statusMessage: `Transform Space: ${transformSpace.toUpperCase()}` }),
   toggleGrid: () => set((s) => ({ showGrid: !s.showGrid })),
   toggleAxes: () => set((s) => ({ showAxes: !s.showAxes })),
   setStatusMessage: (statusMessage) => set({ statusMessage }),
 
+  setSelectedVertexKeys: (selectedVertexKeys) => set({ selectedVertexKeys }),
+  setSelectedEdgeKeys: (selectedEdgeKeys) => set({ selectedEdgeKeys }),
   setSelectedFaceIndices: (selectedFaceIndices) => set({ selectedFaceIndices }),
+  clearSubSelection: () =>
+    set({ selectedVertexKeys: [], selectedEdgeKeys: [], selectedFaceIndices: [] }),
   setSelectCoplanarFaces: (selectCoplanarFaces) => set({ selectCoplanarFaces }),
+  setBoxSelectActive: (boxSelectActive) =>
+    set({
+      boxSelectActive,
+      statusMessage: boxSelectActive
+        ? 'Box Select [B]: drag a marquee rectangle to select elements'
+        : 'Box Select off',
+    }),
+
+  setGridSnapEnabled: (gridSnapEnabled) =>
+    set({ gridSnapEnabled, statusMessage: `Grid Snap ${gridSnapEnabled ? 'ON' : 'OFF'}` }),
+  setGridSnapStep: (gridSnapStep) => set({ gridSnapStep }),
+  setAngleSnapDegrees: (angleSnapDegrees) => set({ angleSnapDegrees }),
+  setVertexSnapEnabled: (vertexSnapEnabled) =>
+    set({ vertexSnapEnabled, statusMessage: `Vertex Snap ${vertexSnapEnabled ? 'ON' : 'OFF'}` }),
 
   setPaintColor: (paintColor) => set({ paintColor }),
   setPaintSize: (paintSize) => set({ paintSize }),
@@ -451,9 +560,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setLightAngle: (lightAngle) => set({ lightAngle }),
   setShadowsEnabled: (shadowsEnabled) => set({ shadowsEnabled }),
 
-  pushUndoSnapshot: () =>
+  pushUndoSnapshot: (label = 'Edit') =>
     set((s) => ({
-      undoStack: [...s.undoStack.slice(-24), cloneObjectsSnapshot(s.objects)],
+      undoStack: [...s.undoStack.slice(-29), cloneHistoryEntry(label, s)],
       redoStack: [],
     })),
 
@@ -462,11 +571,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       if (s.undoStack.length === 0) return s;
       const previous = s.undoStack[s.undoStack.length - 1];
       return {
-        objects: previous,
+        objects: previous.objects,
+        textures: previous.textures,
+        shaders: previous.shaders,
         undoStack: s.undoStack.slice(0, -1),
-        redoStack: [...s.redoStack.slice(-24), cloneObjectsSnapshot(s.objects)],
+        redoStack: [...s.redoStack.slice(-29), cloneHistoryEntry(previous.label, s)],
+        selectedVertexKeys: [],
+        selectedEdgeKeys: [],
         selectedFaceIndices: [],
-        statusMessage: 'Undo',
+        statusMessage: `Undo: ${previous.label}`,
       };
     }),
 
@@ -475,18 +588,28 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       if (s.redoStack.length === 0) return s;
       const next = s.redoStack[s.redoStack.length - 1];
       return {
-        objects: next,
+        objects: next.objects,
+        textures: next.textures,
+        shaders: next.shaders,
         redoStack: s.redoStack.slice(0, -1),
-        undoStack: [...s.undoStack.slice(-24), cloneObjectsSnapshot(s.objects)],
+        undoStack: [...s.undoStack.slice(-29), cloneHistoryEntry(next.label, s)],
+        selectedVertexKeys: [],
+        selectedEdgeKeys: [],
         selectedFaceIndices: [],
-        statusMessage: 'Redo',
+        statusMessage: `Redo: ${next.label}`,
       };
     }),
 
-  selectObject: (selectedObjectId) => set({ selectedObjectId, selectedFaceIndices: [] }),
+  selectObject: (selectedObjectId) =>
+    set({
+      selectedObjectId,
+      selectedVertexKeys: [],
+      selectedEdgeKeys: [],
+      selectedFaceIndices: [],
+    }),
 
   addObject: (primitive) => {
-    get().pushUndoSnapshot();
+    get().pushUndoSnapshot(`Add ${primitive}`);
     const id = nextId('obj');
     const count = get().objects.length + 1;
     const label = primitive.charAt(0).toUpperCase() + primitive.slice(1);
@@ -497,6 +620,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       primitive,
       segments: defaultSegs,
       customMesh: createEditableMeshFromPrimitive(primitive, defaultSegs),
+      modifiers: [],
       visible: true,
       position: { x: (Math.random() - 0.5) * 2.5, y: 1, z: (Math.random() - 0.5) * 2.5 },
       rotation: { x: 0, y: 0, z: 0 },
@@ -521,15 +645,57 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set((s) => ({
       objects: [...s.objects, newObj],
       selectedObjectId: id,
+      selectedVertexKeys: [],
+      selectedEdgeKeys: [],
       selectedFaceIndices: [],
       statusMessage: `Added ${newObj.name}`,
+    }));
+  },
+
+  importMeshes: (entries, sourceName) => {
+    if (entries.length === 0) return;
+    get().pushUndoSnapshot(`Import ${sourceName}`);
+    const created: SceneObject[] = entries.map((entry) => ({
+      id: nextId('obj'),
+      name: entry.name,
+      primitive: 'box',
+      segments: 1,
+      customMesh: entry.mesh,
+      modifiers: [],
+      visible: true,
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      material: {
+        color: entry.color,
+        roughness: entry.roughness,
+        metalness: entry.metalness,
+        emissive: '#000000',
+        emissiveIntensity: 0,
+        opacity: 1,
+        wireframe: false,
+        flatShading: false,
+        textureId: null,
+        shaderId: null,
+      },
+      collider: { type: 'box', bodyType: 'dynamic' },
+    }));
+
+    const totalTris = entries.reduce((acc, e) => acc + Math.floor(e.mesh.positions.length / 9), 0);
+    set((s) => ({
+      objects: [...s.objects, ...created],
+      selectedObjectId: created[0].id,
+      selectedVertexKeys: [],
+      selectedEdgeKeys: [],
+      selectedFaceIndices: [],
+      statusMessage: `Imported "${sourceName}" (${created.length} mesh(es), ${totalTris} tris)`,
     }));
   },
 
   duplicateObject: (id) => {
     const src = get().objects.find((o) => o.id === id);
     if (!src) return;
-    get().pushUndoSnapshot();
+    get().pushUndoSnapshot(`Duplicate ${src.name}`);
     const copyId = nextId('obj');
     const copy: SceneObject = {
       ...src,
@@ -540,6 +706,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       scale: { ...src.scale },
       material: { ...src.material },
       collider: { ...src.collider },
+      modifiers: src.modifiers.map((m) => ({ ...m, id: nextId('mod') })),
       customMesh: src.customMesh
         ? { positions: [...src.customMesh.positions], uvs: [...src.customMesh.uvs] }
         : null,
@@ -547,18 +714,27 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set((s) => ({
       objects: [...s.objects, copy],
       selectedObjectId: copyId,
+      selectedVertexKeys: [],
+      selectedEdgeKeys: [],
       selectedFaceIndices: [],
       statusMessage: `Duplicated ${src.name}`,
     }));
   },
 
   removeObject: (id) => {
-    get().pushUndoSnapshot();
+    get().pushUndoSnapshot('Delete object');
     set((s) => {
       const next = s.objects.filter((o) => o.id !== id);
       const selectedObjectId =
         s.selectedObjectId === id ? (next[0]?.id ?? null) : s.selectedObjectId;
-      return { objects: next, selectedObjectId, selectedFaceIndices: [], statusMessage: 'Object removed' };
+      return {
+        objects: next,
+        selectedObjectId,
+        selectedVertexKeys: [],
+        selectedEdgeKeys: [],
+        selectedFaceIndices: [],
+        statusMessage: 'Object removed',
+      };
     });
   },
 
@@ -567,27 +743,33 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       objects: s.objects.map((o) => (o.id === id ? { ...o, ...patch } : o)),
     })),
 
-  updateObjectMesh: (id, mesh, newSelection = [], message) => {
-    get().pushUndoSnapshot();
+  updateObjectMesh: (id, mesh, opts) => {
+    if (!opts?.skipHistory) {
+      get().pushUndoSnapshot(opts?.historyLabel ?? 'Mesh edit');
+    }
     set((s) => ({
       objects: s.objects.map((o) => (o.id === id ? { ...o, customMesh: mesh } : o)),
-      selectedFaceIndices: newSelection,
-      statusMessage: message ?? s.statusMessage,
+      selectedVertexKeys: opts?.vertexKeys ?? s.selectedVertexKeys,
+      selectedEdgeKeys: opts?.edgeKeys ?? s.selectedEdgeKeys,
+      selectedFaceIndices: opts?.faceIndices ?? s.selectedFaceIndices,
+      statusMessage: opts?.message ?? s.statusMessage,
     }));
   },
 
   setObjectSegments: (id, segments) => {
     const target = get().objects.find((o) => o.id === id);
     if (!target) return;
-    get().pushUndoSnapshot();
+    get().pushUndoSnapshot('Change segments');
     const clamped = Math.max(1, Math.min(16, Math.round(segments)));
     const rebuilt = createEditableMeshFromPrimitive(target.primitive, clamped);
     set((s) => ({
       objects: s.objects.map((o) =>
         o.id === id ? { ...o, segments: clamped, customMesh: rebuilt } : o
       ),
+      selectedVertexKeys: [],
+      selectedEdgeKeys: [],
       selectedFaceIndices: [],
-      statusMessage: `Rebuilt ${target.name} geometry (segments: ${clamped}, ${Math.floor(rebuilt.positions.length / 9)} tris)`,
+      statusMessage: `Rebuilt ${target.name} (segments: ${clamped}, ${Math.floor(rebuilt.positions.length / 9)} tris)`,
     }));
   },
 
@@ -605,9 +787,115 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       ),
     })),
 
+  // --- Non-destructive Modifier Stack ---
+  addModifier: (objectId, type) => {
+    const st = get();
+    const otherObj = st.objects.find((o) => o.id !== objectId);
+    let mod: MeshModifier;
+    const id = nextId('mod');
+
+    switch (type) {
+      case 'mirror':
+        mod = { id, type: 'mirror', enabled: true, axis: 'x', offset: 0 };
+        break;
+      case 'array':
+        mod = { id, type: 'array', enabled: true, count: 3, offsetX: 1.5, offsetY: 0, offsetZ: 0, rotateY: 0 };
+        break;
+      case 'subsurf':
+        mod = { id, type: 'subsurf', enabled: true, levels: 1, smoothFactor: 0.75 };
+        break;
+      case 'decimate':
+        mod = { id, type: 'decimate', enabled: true, cellSize: 0.2 };
+        break;
+      case 'boolean':
+        mod = {
+          id,
+          type: 'boolean',
+          enabled: true,
+          operation: 'subtract',
+          targetObjectId: otherObj?.id ?? '',
+        };
+        break;
+    }
+
+    get().pushUndoSnapshot(`Add ${type} modifier`);
+    set((s) => ({
+      objects: s.objects.map((o) =>
+        o.id === objectId ? { ...o, modifiers: [...o.modifiers, mod] } : o
+      ),
+      statusMessage: `Added ${type.toUpperCase()} modifier`,
+    }));
+  },
+
+  updateModifier: (objectId, modId, patch) =>
+    set((s) => ({
+      objects: s.objects.map((o) =>
+        o.id === objectId
+          ? {
+              ...o,
+              modifiers: o.modifiers.map((m) =>
+                m.id === modId ? ({ ...m, ...patch } as MeshModifier) : m
+              ),
+            }
+          : o
+      ),
+    })),
+
+  removeModifier: (objectId, modId) => {
+    get().pushUndoSnapshot('Remove modifier');
+    set((s) => ({
+      objects: s.objects.map((o) =>
+        o.id === objectId ? { ...o, modifiers: o.modifiers.filter((m) => m.id !== modId) } : o
+      ),
+      statusMessage: 'Modifier removed',
+    }));
+  },
+
+  moveModifier: (objectId, modId, dir) =>
+    set((s) => ({
+      objects: s.objects.map((o) => {
+        if (o.id !== objectId) return o;
+        const idx = o.modifiers.findIndex((m) => m.id === modId);
+        const target = idx + dir;
+        if (idx < 0 || target < 0 || target >= o.modifiers.length) return o;
+        const copy = [...o.modifiers];
+        const [item] = copy.splice(idx, 1);
+        copy.splice(target, 0, item);
+        return { ...o, modifiers: copy };
+      }),
+    })),
+
+  applyModifier: (objectId, modId) => {
+    const st = get();
+    const obj = st.objects.find((o) => o.id === objectId);
+    if (!obj) return;
+    const modIndex = obj.modifiers.findIndex((m) => m.id === modId);
+    if (modIndex === -1) return;
+
+    get().pushUndoSnapshot(`Apply ${obj.modifiers[modIndex].type} modifier`);
+    // Bake up through the chosen modifier into base customMesh
+    const partialHost: SceneObject = {
+      ...obj,
+      modifiers: obj.modifiers.slice(0, modIndex + 1),
+    };
+    const baked = evaluateModifierStack(partialHost, st.objects);
+    const remaining = obj.modifiers.slice(modIndex + 1);
+
+    set((s) => ({
+      objects: s.objects.map((o) =>
+        o.id === objectId ? { ...o, customMesh: baked, modifiers: remaining } : o
+      ),
+      selectedVertexKeys: [],
+      selectedEdgeKeys: [],
+      selectedFaceIndices: [],
+      statusMessage: `Applied modifier → ${Math.floor(baked.positions.length / 9)} tris`,
+    }));
+  },
+
   selectTexture: (activeTextureId) => set({ activeTextureId }),
 
   addTexture: () => {
+    get().pushUndoSnapshot('Add texture');
     const id = nextId('tex');
     const idx = get().textures.length + 1;
     const maps = generateTextureMaps({
@@ -650,6 +938,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         return existing;
       }
     }
+    get().pushUndoSnapshot('Create paint canvas');
     const id = nextId('tex');
     const maps = createSolidTextureDataUrl(obj.material.color, 512);
     const tex: TextureAsset = {
@@ -677,10 +966,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     return tex;
   },
 
-  updateTexture: (id, patch) =>
+  updateTexture: (id, patch, recordHistory = false) => {
+    if (recordHistory) get().pushUndoSnapshot('Edit texture');
     set((s) => ({
       textures: s.textures.map((t) => (t.id === id ? { ...t, ...patch } : t)),
-    })),
+    }));
+  },
 
   applyTextureToSelected: (textureId) => {
     const targetId = get().selectedObjectId;
@@ -688,6 +979,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       set({ statusMessage: 'Select a 3D object in Modeler first' });
       return;
     }
+    get().pushUndoSnapshot('Apply texture');
     const tex = get().textures.find((t) => t.id === textureId);
     get().updateObjectMaterial(targetId, { textureId, shaderId: null });
     set({
@@ -698,6 +990,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   selectShader: (activeShaderId) => set({ activeShaderId }),
 
   addShaderFromPreset: (presetIndex) => {
+    get().pushUndoSnapshot('Add shader');
     const preset = SHADER_PRESETS[presetIndex] ?? SHADER_PRESETS[0];
     const id = nextId('shd');
     const shader: ShaderAsset = {
@@ -732,6 +1025,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       set({ statusMessage: 'Select a 3D object in Modeler first' });
       return;
     }
+    get().pushUndoSnapshot('Apply shader');
     const sh = get().shaders.find((s) => s.id === shaderId);
     get().updateObjectMaterial(targetId, { shaderId });
     set({

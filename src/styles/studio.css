@@ -611,3 +611,26 @@ input[type='checkbox'] {
   color: var(--accent-active-text);
   border: 1px solid var(--border);
 }
+
+.marquee-box {
+  position: absolute;
+  border: 1.5px dashed var(--accent);
+  background: var(--accent-soft);
+  pointer-events: none;
+  z-index: 30;
+}
+
+.drop-overlay {
+  position: absolute;
+  inset: 10px;
+  border: 2px dashed var(--accent);
+  border-radius: 12px;
+  background: var(--bg-toolbar);
+  display: grid;
+  place-items: center;
+  z-index: 40;
+  font-weight: 600;
+  font-size: 15px;
+  color: var(--accent-active-text);
+  pointer-events: none;
+}

@@ -6,10 +6,20 @@ import {
   createPrimitiveGeometry,
   editableMeshToGeometry,
 } from './meshEditor';
+import { evaluateModifierStack } from './modifiers';
 
 export { createPrimitiveGeometry };
 
-export function buildGeometryForObject(obj: SceneObject): THREE.BufferGeometry {
+export function buildGeometryForObject(
+  obj: SceneObject,
+  allObjects: SceneObject[] = []
+): THREE.BufferGeometry {
+  if (obj.modifiers && obj.modifiers.length > 0) {
+    const evaluated = evaluateModifierStack(obj, allObjects);
+    if (evaluated.positions.length >= 9) {
+      return editableMeshToGeometry(evaluated);
+    }
+  }
   if (obj.customMesh && obj.customMesh.positions.length >= 9) {
     return editableMeshToGeometry(obj.customMesh);
   }
@@ -27,7 +37,7 @@ export function buildExportGroup(
 
   for (const obj of objects) {
     if (!obj.visible) continue;
-    const geo = buildGeometryForObject(obj);
+    const geo = buildGeometryForObject(obj, objects);
 
     const matParams: THREE.MeshStandardMaterialParameters = {
       color: new THREE.Color(obj.material.color),
@@ -131,11 +141,14 @@ export function buildLuminaAssetManifest(
 ) {
   return {
     format: 'luasset',
-    version: '1.1',
+    version: '1.2',
     engineTarget: 'LuminaEngine >=1.5.0',
     createdAt: new Date().toISOString(),
     name: projectName,
-    objects,
+    objects: objects.map((o) => ({
+      ...o,
+      evaluatedMesh: evaluateModifierStack(o, objects),
+    })),
     textures: textures.map((t) => ({
       id: t.id,
       name: t.name,
@@ -175,10 +188,11 @@ export function generateLuminaSnippet(projectName: string, objects: SceneObject[
   for (const obj of objects) {
     if (!obj.visible) continue;
     const varName = obj.name.replace(/[^a-zA-Z0-9_]/g, '_');
-    const triCount = obj.customMesh ? Math.floor(obj.customMesh.positions.length / 9) : 0;
+    const evaluated = evaluateModifierStack(obj, objects);
+    const triCount = Math.floor(evaluated.positions.length / 9);
 
     lines.push(`  {`);
-    lines.push(`    // ${obj.name} (${triCount} triangles)`);
+    lines.push(`    // ${obj.name} (${triCount} tris, modifiers: ${obj.modifiers.length})`);
     lines.push(`    const go = new GameObject('${varName}');`);
     lines.push(`    const geo = new THREE.BoxGeometry(1, 1, 1); // Or load ${projectName}.glb / ${projectName}.luasset.json`);
     lines.push(`    const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({`);
