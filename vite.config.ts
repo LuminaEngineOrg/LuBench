@@ -10,6 +10,9 @@ export default defineConfig({
     port: 1420,
     strictPort: true,
     host: host || false,
+    fs: {
+      strict: false,
+    },
     hmr: host
       ? {
           protocol: 'ws',
