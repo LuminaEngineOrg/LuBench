@@ -1,5 +1,5 @@
-import React from 'react';
-import { Box, Image as ImageIcon, Package, Sparkles } from 'lucide-react';
+import React, { useEffect } from 'react';
+import { Box, Image as ImageIcon, Moon, Package, Sparkles, Sun } from 'lucide-react';
 import { useStudioStore, type StudioTab } from './store/useStudioStore';
 import { ModelerWorkspace } from './modules/modeler/ModelerWorkspace';
 import { TextureWorkspace } from './modules/textures/TextureWorkspace';
@@ -14,8 +14,20 @@ const TABS: { id: StudioTab; label: string; icon: React.ReactNode }[] = [
 ];
 
 export const App: React.FC = () => {
-  const { activeTab, setActiveTab, projectName, setProjectName, statusMessage, objects } =
-    useStudioStore();
+  const {
+    activeTab,
+    theme,
+    setActiveTab,
+    toggleTheme,
+    projectName,
+    setProjectName,
+    statusMessage,
+    objects,
+  } = useStudioStore();
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+  }, [theme]);
 
   return (
     <div className="studio-shell">
@@ -44,8 +56,16 @@ export const App: React.FC = () => {
           ))}
         </nav>
 
-        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-          v0.1.0 • LuminaEngine Target
+        <div className="topbar-right">
+          <button
+            className="btn sm"
+            onClick={toggleTheme}
+            title={`Switch to ${theme === 'dark' ? 'Light' : 'Dark'} theme`}
+          >
+            {theme === 'dark' ? <Sun size={13} /> : <Moon size={13} />}
+            {theme === 'dark' ? 'Light' : 'Dark'}
+          </button>
+          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>v0.2.0</span>
         </div>
       </header>
 
@@ -59,7 +79,7 @@ export const App: React.FC = () => {
       <footer className="statusbar">
         <span>{statusMessage}</span>
         <span>
-          Objects: {objects.length} • Hotkeys: [G] Move [R] Rotate [S] Scale
+          Objects: {objects.length} • Modes: [1] Object [2] Edit [3] Paint • [G/R/S] • [Ctrl+Z] Undo
         </span>
       </footer>
     </div>
@@ -67,4 +87,3 @@ export const App: React.FC = () => {
 };
 
 export default App;
-

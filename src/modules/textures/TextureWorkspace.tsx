@@ -6,6 +6,7 @@ import {
   generateTextureMaps,
   type TexturePattern,
 } from '../../utils/proceduralTextures';
+import { ResizableLayout } from '../../components/ResizableLayout';
 
 const PATTERNS: { value: TexturePattern; label: string }[] = [
   { value: 'scifi-grid', label: 'Sci-Fi Panel' },
@@ -33,7 +34,6 @@ export const TextureWorkspace: React.FC = () => {
   const [brushColor, setBrushColor] = useState('#ffffff');
   const [brushSize, setBrushSize] = useState(10);
 
-  // Sync active albedo image onto the interactive paint canvas
   useEffect(() => {
     const canvas = paintCanvasRef.current;
     if (!canvas || !active?.albedoDataUrl) return;
@@ -96,212 +96,218 @@ export const TextureWorkspace: React.FC = () => {
     a.click();
   };
 
-  return (
-    <div className="split-2">
-      {/* Left Panel: Texture Library & Parameters */}
-      <aside className="panel">
-        <div className="panel-header">
-          <span>Texture Library</span>
-          <button className="btn sm primary" onClick={addTexture}>
-            <Plus size={12} /> New
-          </button>
-        </div>
-        <div className="panel-body">
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            {textures.map((t) => (
-              <div
-                key={t.id}
-                className={`list-item ${t.id === active.id ? 'selected' : ''}`}
-                onClick={() => selectTexture(t.id)}
-              >
-                <span>{t.name}</span>
-                <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>{t.size}px</span>
-              </div>
-            ))}
+  const leftContent = (
+    <>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+        {textures.map((t) => (
+          <div
+            key={t.id}
+            className={`list-item ${t.id === active.id ? 'selected' : ''}`}
+            onClick={() => selectTexture(t.id)}
+          >
+            <span>{t.name}</span>
+            <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>{t.size}px</span>
           </div>
+        ))}
+      </div>
 
-          <div>
-            <div className="section-title">Generator Parameters</div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+      <div className="divider" />
+
+      <div>
+        <div className="section-title">Generator Parameters</div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <input
+            type="text"
+            value={active.name}
+            onChange={(e) => updateTexture(active.id, { name: e.target.value })}
+          />
+          <div className="field-row">
+            <label>Pattern</label>
+            <select
+              style={{ width: 135 }}
+              value={active.pattern}
+              onChange={(e) => regenerate({ pattern: e.target.value as TexturePattern })}
+            >
+              {PATTERNS.map((p) => (
+                <option key={p.value} value={p.value}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="field-row">
+            <label>Resolution</label>
+            <select
+              style={{ width: 135 }}
+              value={active.size}
+              onChange={(e) => regenerate({ size: Number(e.target.value) })}
+            >
+              <option value={128}>128 × 128</option>
+              <option value={256}>256 × 256</option>
+              <option value={512}>512 × 512</option>
+            </select>
+          </div>
+          <div className="field-row">
+            <label>Color A / B</label>
+            <div style={{ display: 'flex', gap: 6 }}>
               <input
-                type="text"
-                value={active.name}
-                onChange={(e) => updateTexture(active.id, { name: e.target.value })}
+                type="color"
+                value={active.colorA}
+                onChange={(e) => regenerate({ colorA: e.target.value })}
               />
-              <div className="field-row">
-                <label>Pattern</label>
-                <select
-                  style={{ width: 140 }}
-                  value={active.pattern}
-                  onChange={(e) => regenerate({ pattern: e.target.value as TexturePattern })}
-                >
-                  {PATTERNS.map((p) => (
-                    <option key={p.value} value={p.value}>
-                      {p.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="field-row">
-                <label>Resolution</label>
-                <select
-                  style={{ width: 140 }}
-                  value={active.size}
-                  onChange={(e) => regenerate({ size: Number(e.target.value) })}
-                >
-                  <option value={128}>128 × 128</option>
-                  <option value={256}>256 × 256</option>
-                  <option value={512}>512 × 512</option>
-                </select>
-              </div>
-              <div className="field-row">
-                <label>Color A / B</label>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <input
-                    type="color"
-                    value={active.colorA}
-                    onChange={(e) => regenerate({ colorA: e.target.value })}
-                  />
-                  <input
-                    type="color"
-                    value={active.colorB}
-                    onChange={(e) => regenerate({ colorB: e.target.value })}
-                  />
-                </div>
-              </div>
-              <div className="field-row">
-                <label>Tiling ({active.scale})</label>
-                <input
-                  type="range"
-                  min={1}
-                  max={16}
-                  step={1}
-                  value={active.scale}
-                  onChange={(e) => regenerate({ scale: Number(e.target.value) })}
-                />
-              </div>
-              <div className="field-row">
-                <label>Normal Depth ({active.normalStrength.toFixed(1)})</label>
-                <input
-                  type="range"
-                  min={0.5}
-                  max={6}
-                  step={0.1}
-                  value={active.normalStrength}
-                  onChange={(e) => regenerate({ normalStrength: Number(e.target.value) })}
-                />
-              </div>
-              <div className="field-row">
-                <label>Seed</label>
-                <input
-                  type="number"
-                  style={{ width: 90 }}
-                  value={active.seed}
-                  onChange={(e) => regenerate({ seed: Number(e.target.value) || 0 })}
-                />
-              </div>
+              <input
+                type="color"
+                value={active.colorB}
+                onChange={(e) => regenerate({ colorB: e.target.value })}
+              />
             </div>
+          </div>
+          <div className="field-row">
+            <label>Tiling ({active.scale})</label>
+            <input
+              type="range"
+              min={1}
+              max={16}
+              step={1}
+              value={active.scale}
+              onChange={(e) => regenerate({ scale: Number(e.target.value) })}
+            />
+          </div>
+          <div className="field-row">
+            <label>Normal Depth ({active.normalStrength.toFixed(1)})</label>
+            <input
+              type="range"
+              min={0.5}
+              max={6}
+              step={0.1}
+              value={active.normalStrength}
+              onChange={(e) => regenerate({ normalStrength: Number(e.target.value) })}
+            />
+          </div>
+          <div className="field-row">
+            <label>Seed</label>
+            <input
+              type="number"
+              style={{ width: 90 }}
+              value={active.seed}
+              onChange={(e) => regenerate({ seed: Number(e.target.value) || 0 })}
+            />
+          </div>
+        </div>
+      </div>
+
+      <div className="divider" />
+
+      <div>
+        <div className="section-title">2D Brush Overpaint</div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="field-row">
+            <label>Brush Color</label>
+            <input type="color" value={brushColor} onChange={(e) => setBrushColor(e.target.value)} />
+          </div>
+          <div className="field-row">
+            <label>Size ({brushSize}px)</label>
+            <input
+              type="range"
+              min={2}
+              max={48}
+              value={brushSize}
+              onChange={(e) => setBrushSize(Number(e.target.value))}
+            />
+          </div>
+        </div>
+      </div>
+
+      <button className="btn primary" onClick={() => applyTextureToSelected(active.id)}>
+        <Wand2 size={14} /> Apply to Selected 3D Object
+      </button>
+    </>
+  );
+
+  const centerContent = (
+    <section className="panel-body" style={{ padding: 20 }}>
+      <div className="card">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div>
+            <strong>PBR Texture Maps — {active.name}</strong>
+            <div style={{ color: 'var(--text-muted)', fontSize: 12, marginTop: 2 }}>
+              <Brush size={12} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+              Paint directly on the Albedo canvas (or in 3D Face Paint mode) to auto-rebuild Normal & Roughness maps.
+            </div>
+          </div>
+          <button className="btn sm" onClick={() => regenerate({ seed: Math.floor(Math.random() * 999) })}>
+            <Sparkles size={13} /> Randomize Seed
+          </button>
+        </div>
+
+        <div className="map-grid">
+          <div>
+            <div className="field-row" style={{ marginBottom: 6 }}>
+              <span className="section-title">Albedo (Paintable)</span>
+              <button className="btn sm" onClick={() => downloadMap(active.albedoDataUrl, 'albedo')}>
+                <Download size={12} /> PNG
+              </button>
+            </div>
+            <canvas
+              ref={paintCanvasRef}
+              className="map-preview-img"
+              style={{ cursor: 'crosshair', touchAction: 'none' }}
+              onPointerDown={(e) => {
+                setPainting(true);
+                paintAt(e);
+              }}
+              onPointerMove={(e) => {
+                if (painting) paintAt(e);
+              }}
+              onPointerUp={() => {
+                if (painting) {
+                  setPainting(false);
+                  commitPaintStroke();
+                }
+              }}
+              onPointerLeave={() => {
+                if (painting) {
+                  setPainting(false);
+                  commitPaintStroke();
+                }
+              }}
+            />
           </div>
 
           <div>
-            <div className="section-title">Brush Overpaint</div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div className="field-row">
-                <label>Brush Color</label>
-                <input type="color" value={brushColor} onChange={(e) => setBrushColor(e.target.value)} />
-              </div>
-              <div className="field-row">
-                <label>Size ({brushSize}px)</label>
-                <input
-                  type="range"
-                  min={2}
-                  max={48}
-                  value={brushSize}
-                  onChange={(e) => setBrushSize(Number(e.target.value))}
-                />
-              </div>
+            <div className="field-row" style={{ marginBottom: 6 }}>
+              <span className="section-title">Normal Map (Sobel)</span>
+              <button className="btn sm" onClick={() => downloadMap(active.normalDataUrl, 'normal')}>
+                <Download size={12} /> PNG
+              </button>
             </div>
+            <img src={active.normalDataUrl} alt="Normal Map" className="map-preview-img" />
           </div>
 
-          <button className="btn primary" onClick={() => applyTextureToSelected(active.id)}>
-            <Wand2 size={14} /> Apply to Selected 3D Object
-          </button>
-        </div>
-      </aside>
-
-      {/* Right Area: Interactive Albedo Canvas + Auto PBR Maps */}
-      <section className="panel-body" style={{ flex: 1, padding: 20 }}>
-        <div className="card">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <div>
-              <strong>PBR Texture Maps — {active.name}</strong>
-              <div style={{ color: 'var(--text-muted)', fontSize: 12, marginTop: 2 }}>
-                <Brush size={12} style={{ verticalAlign: 'middle', marginRight: 5 }} />
-                Paint directly on the Albedo canvas to auto-rebuild Normal and Roughness maps.
-              </div>
+          <div>
+            <div className="field-row" style={{ marginBottom: 6 }}>
+              <span className="section-title">Roughness Map</span>
+              <button className="btn sm" onClick={() => downloadMap(active.roughnessDataUrl, 'roughness')}>
+                <Download size={12} /> PNG
+              </button>
             </div>
-            <button className="btn sm" onClick={() => regenerate({ seed: Math.floor(Math.random() * 999) })}>
-              <Sparkles size={13} /> Randomize Seed
-            </button>
-          </div>
-
-          <div className="map-grid">
-            <div>
-              <div className="field-row" style={{ marginBottom: 6 }}>
-                <span className="section-title">Albedo (Paintable)</span>
-                <button className="btn sm" onClick={() => downloadMap(active.albedoDataUrl, 'albedo')}>
-                  <Download size={12} /> PNG
-                </button>
-              </div>
-              <canvas
-                ref={paintCanvasRef}
-                className="map-preview-img"
-                style={{ cursor: 'crosshair', touchAction: 'none' }}
-                onPointerDown={(e) => {
-                  setPainting(true);
-                  paintAt(e);
-                }}
-                onPointerMove={(e) => {
-                  if (painting) paintAt(e);
-                }}
-                onPointerUp={() => {
-                  if (painting) {
-                    setPainting(false);
-                    commitPaintStroke();
-                  }
-                }}
-                onPointerLeave={() => {
-                  if (painting) {
-                    setPainting(false);
-                    commitPaintStroke();
-                  }
-                }}
-              />
-            </div>
-
-            <div>
-              <div className="field-row" style={{ marginBottom: 6 }}>
-                <span className="section-title">Normal Map (Sobel)</span>
-                <button className="btn sm" onClick={() => downloadMap(active.normalDataUrl, 'normal')}>
-                  <Download size={12} /> PNG
-                </button>
-              </div>
-              <img src={active.normalDataUrl} alt="Normal Map" className="map-preview-img" />
-            </div>
-
-            <div>
-              <div className="field-row" style={{ marginBottom: 6 }}>
-                <span className="section-title">Roughness Map</span>
-                <button className="btn sm" onClick={() => downloadMap(active.roughnessDataUrl, 'roughness')}>
-                  <Download size={12} /> PNG
-                </button>
-              </div>
-              <img src={active.roughnessDataUrl} alt="Roughness Map" className="map-preview-img" />
-            </div>
+            <img src={active.roughnessDataUrl} alt="Roughness Map" className="map-preview-img" />
           </div>
         </div>
-      </section>
-    </div>
+      </div>
+    </section>
+  );
+
+  return (
+    <ResizableLayout
+      leftTitle="Texture Library"
+      leftHeaderExtra={
+        <button className="btn sm primary" onClick={addTexture}>
+          <Plus size={12} /> New
+        </button>
+      }
+      leftContent={leftContent}
+      centerContent={centerContent}
+    />
   );
 };
-

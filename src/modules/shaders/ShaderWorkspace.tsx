@@ -5,6 +5,7 @@ import { Download, Plus, Sparkles, Wand2 } from 'lucide-react';
 import { useStudioStore, type PrimitiveType } from '../../store/useStudioStore';
 import { SHADER_PRESETS } from '../../utils/shaderPresets';
 import { createPrimitiveGeometry, downloadBlob } from '../../utils/exporters';
+import { ResizableLayout } from '../../components/ResizableLayout';
 
 export const ShaderWorkspace: React.FC = () => {
   const {
@@ -45,7 +46,7 @@ export const ShaderWorkspace: React.FC = () => {
     controls.enableDamping = true;
 
     const mesh = new THREE.Mesh(
-      createPrimitiveGeometry('sphere'),
+      createPrimitiveGeometry('sphere', 3),
       new THREE.MeshBasicMaterial({ color: 0xffffff })
     );
     scene.add(mesh);
@@ -90,7 +91,7 @@ export const ShaderWorkspace: React.FC = () => {
   useEffect(() => {
     const mesh = meshRef.current;
     if (!mesh || !active) return;
-    const nextGeo = createPrimitiveGeometry(previewShape);
+    const nextGeo = createPrimitiveGeometry(previewShape, 3);
     mesh.geometry.dispose();
     mesh.geometry = nextGeo;
   }, [previewShape]);
@@ -138,151 +139,159 @@ export const ShaderWorkspace: React.FC = () => {
     downloadBlob(new Blob([payload], { type: 'application/json' }), `${active.name}.lushader.json`);
   };
 
-  return (
-    <div className="split-3">
-      {/* Left: Shader List & Uniforms */}
-      <aside className="panel">
-        <div className="panel-header">
-          <span>Shader Lab</span>
-          <button className="btn sm primary" onClick={() => addShaderFromPreset(0)}>
-            <Plus size={12} /> New
-          </button>
-        </div>
-        <div className="panel-body">
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            {shaders.map((sh) => (
-              <div
-                key={sh.id}
-                className={`list-item ${sh.id === active.id ? 'selected' : ''}`}
-                onClick={() => selectShader(sh.id)}
-              >
-                <span>{sh.name}</span>
-              </div>
-            ))}
-          </div>
-
-          <div>
-            <div className="section-title">Presets</div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-              {SHADER_PRESETS.map((preset, idx) => (
-                <button key={preset.name} className="btn sm" onClick={() => addShaderFromPreset(idx)}>
-                  <Sparkles size={12} /> {preset.name}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div>
-            <div className="section-title">Uniforms</div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <input
-                type="text"
-                value={active.name}
-                onChange={(e) => updateShader(active.id, { name: e.target.value })}
-              />
-              <div className="field-row">
-                <label>uColorA / uColorB</label>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <input
-                    type="color"
-                    value={active.uniforms.colorA}
-                    onChange={(e) => updateShaderUniforms(active.id, { colorA: e.target.value })}
-                  />
-                  <input
-                    type="color"
-                    value={active.uniforms.colorB}
-                    onChange={(e) => updateShaderUniforms(active.id, { colorB: e.target.value })}
-                  />
-                </div>
-              </div>
-              <div className="field-row">
-                <label>uSpeed ({active.uniforms.speed.toFixed(1)})</label>
-                <input
-                  type="range"
-                  min={0}
-                  max={5}
-                  step={0.1}
-                  value={active.uniforms.speed}
-                  onChange={(e) => updateShaderUniforms(active.id, { speed: Number(e.target.value) })}
-                />
-              </div>
-              <div className="field-row">
-                <label>uIntensity ({active.uniforms.intensity.toFixed(2)})</label>
-                <input
-                  type="range"
-                  min={0.1}
-                  max={2.5}
-                  step={0.05}
-                  value={active.uniforms.intensity}
-                  onChange={(e) => updateShaderUniforms(active.id, { intensity: Number(e.target.value) })}
-                />
-              </div>
-            </div>
-          </div>
-
-          <button className="btn primary" onClick={() => applyShaderToSelected(active.id)}>
-            <Wand2 size={14} /> Apply to Selected 3D Object
-          </button>
-          <button className="btn" onClick={exportShaderJson}>
-            <Download size={14} /> Export .lushader.json
-          </button>
-        </div>
-      </aside>
-
-      {/* Center: GLSL Editor */}
-      <section className="panel" style={{ borderRight: '1px solid var(--border)' }}>
-        <div className="panel-header">
-          <div style={{ display: 'flex', gap: 6 }}>
-            <button
-              className={`btn sm ${codeTab === 'fragment' ? 'active' : ''}`}
-              onClick={() => setCodeTab('fragment')}
-            >
-              Fragment GLSL
-            </button>
-            <button
-              className={`btn sm ${codeTab === 'vertex' ? 'active' : ''}`}
-              onClick={() => setCodeTab('vertex')}
-            >
-              Vertex GLSL
-            </button>
-          </div>
-          <span>Live WebGL</span>
-        </div>
-        <div style={{ padding: 12, flex: 1, display: 'flex' }}>
-          <textarea
-            className="code-editor"
-            spellCheck={false}
-            value={codeTab === 'fragment' ? active.fragmentShader : active.vertexShader}
-            onChange={(e) =>
-              updateShader(
-                active.id,
-                codeTab === 'fragment'
-                  ? { fragmentShader: e.target.value }
-                  : { vertexShader: e.target.value }
-              )
-            }
-          />
-        </div>
-      </section>
-
-      {/* Right: Live Shader Preview */}
-      <aside className="panel right">
-        <div className="panel-header">
-          <span>Preview</span>
-          <select
-            style={{ width: 100 }}
-            value={previewShape}
-            onChange={(e) => setPreviewShape(e.target.value as PrimitiveType)}
+  const leftContent = (
+    <>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+        {shaders.map((sh) => (
+          <div
+            key={sh.id}
+            className={`list-item ${sh.id === active.id ? 'selected' : ''}`}
+            onClick={() => selectShader(sh.id)}
           >
-            <option value="sphere">Sphere</option>
-            <option value="box">Cube</option>
-            <option value="torus">Torus</option>
-            <option value="icosahedron">Icosahedron</option>
-          </select>
+            <span>{sh.name}</span>
+          </div>
+        ))}
+      </div>
+
+      <div className="divider" />
+
+      <div>
+        <div className="section-title">Presets</div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+          {SHADER_PRESETS.map((preset, idx) => (
+            <button key={preset.name} className="btn sm" onClick={() => addShaderFromPreset(idx)}>
+              <Sparkles size={12} /> {preset.name}
+            </button>
+          ))}
         </div>
-        <div ref={previewRef} className="viewport-wrap" style={{ flex: 1 }} />
-      </aside>
+      </div>
+
+      <div className="divider" />
+
+      <div>
+        <div className="section-title">Uniforms</div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <input
+            type="text"
+            value={active.name}
+            onChange={(e) => updateShader(active.id, { name: e.target.value })}
+          />
+          <div className="field-row">
+            <label>uColorA / uColorB</label>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <input
+                type="color"
+                value={active.uniforms.colorA}
+                onChange={(e) => updateShaderUniforms(active.id, { colorA: e.target.value })}
+              />
+              <input
+                type="color"
+                value={active.uniforms.colorB}
+                onChange={(e) => updateShaderUniforms(active.id, { colorB: e.target.value })}
+              />
+            </div>
+          </div>
+          <div className="field-row">
+            <label>uSpeed ({active.uniforms.speed.toFixed(1)})</label>
+            <input
+              type="range"
+              min={0}
+              max={5}
+              step={0.1}
+              value={active.uniforms.speed}
+              onChange={(e) => updateShaderUniforms(active.id, { speed: Number(e.target.value) })}
+            />
+          </div>
+          <div className="field-row">
+            <label>uIntensity ({active.uniforms.intensity.toFixed(2)})</label>
+            <input
+              type="range"
+              min={0.1}
+              max={2.5}
+              step={0.05}
+              value={active.uniforms.intensity}
+              onChange={(e) => updateShaderUniforms(active.id, { intensity: Number(e.target.value) })}
+            />
+          </div>
+        </div>
+      </div>
+
+      <button className="btn primary" onClick={() => applyShaderToSelected(active.id)}>
+        <Wand2 size={14} /> Apply to Selected 3D Object
+      </button>
+      <button className="btn" onClick={exportShaderJson}>
+        <Download size={14} /> Export .lushader.json
+      </button>
+    </>
+  );
+
+  const centerContent = (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', background: 'var(--bg-panel)' }}>
+      <div className="panel-header">
+        <div style={{ display: 'flex', gap: 6 }}>
+          <button
+            className={`btn sm ${codeTab === 'fragment' ? 'active' : ''}`}
+            onClick={() => setCodeTab('fragment')}
+          >
+            Fragment GLSL
+          </button>
+          <button
+            className={`btn sm ${codeTab === 'vertex' ? 'active' : ''}`}
+            onClick={() => setCodeTab('vertex')}
+          >
+            Vertex GLSL
+          </button>
+        </div>
+        <span>Live WebGL</span>
+      </div>
+      <div style={{ padding: 12, flex: 1, display: 'flex' }}>
+        <textarea
+          className="code-editor"
+          spellCheck={false}
+          value={codeTab === 'fragment' ? active.fragmentShader : active.vertexShader}
+          onChange={(e) =>
+            updateShader(
+              active.id,
+              codeTab === 'fragment'
+                ? { fragmentShader: e.target.value }
+                : { vertexShader: e.target.value }
+            )
+          }
+        />
+      </div>
     </div>
   );
-};
 
+  const rightContent = (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 280 }}>
+      <div ref={previewRef} className="viewport-wrap" style={{ borderRadius: 8, border: '1px solid var(--border)' }} />
+    </div>
+  );
+
+  return (
+    <ResizableLayout
+      leftTitle="Shader Lab"
+      leftHeaderExtra={
+        <button className="btn sm primary" onClick={() => addShaderFromPreset(0)}>
+          <Plus size={12} /> New
+        </button>
+      }
+      leftContent={leftContent}
+      centerContent={centerContent}
+      rightTitle="Preview"
+      rightHeaderExtra={
+        <select
+          style={{ width: 92, padding: '2px 5px', fontSize: 11 }}
+          value={previewShape}
+          onChange={(e) => setPreviewShape(e.target.value as PrimitiveType)}
+        >
+          <option value="sphere">Sphere</option>
+          <option value="box">Cube</option>
+          <option value="torus">Torus</option>
+          <option value="icosahedron">Ico</option>
+        </select>
+      }
+      rightContent={rightContent}
+    />
+  );
+};

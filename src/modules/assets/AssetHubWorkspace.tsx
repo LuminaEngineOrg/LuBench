@@ -14,6 +14,15 @@ export const AssetHubWorkspace: React.FC = () => {
 
   const snippet = useMemo(() => generateLuminaSnippet(projectName, objects), [projectName, objects]);
 
+  const totalTriangles = useMemo(
+    () =>
+      objects.reduce(
+        (acc, o) => acc + (o.visible && o.customMesh ? Math.floor(o.customMesh.positions.length / 9) : 0),
+        0
+      ),
+    [objects]
+  );
+
   const handleGLB = async () => {
     try {
       await exportSceneAsGLB(projectName, objects, textures);
@@ -50,7 +59,7 @@ export const AssetHubWorkspace: React.FC = () => {
               Asset Export Hub — {projectName}
             </h2>
             <p style={{ margin: '6px 0 0', color: 'var(--text-muted)' }}>
-              Package meshes, PBR textures, custom GLSL shaders, and physics colliders for LuminaEngine v1.5+.
+              Package edited meshes, PBR textures, custom GLSL shaders, and physics colliders for LuminaEngine v1.5+.
             </p>
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
@@ -67,21 +76,23 @@ export const AssetHubWorkspace: React.FC = () => {
         </div>
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 10, marginTop: 8 }}>
-          <div className="card" style={{ background: 'var(--bg-root)', padding: 10 }}>
-            <span className="section-title">3D Objects</span>
-            <strong style={{ fontSize: 20 }}>{objects.filter((o) => o.visible).length}</strong>
+          <div className="stat-card">
+            <span className="section-title">3D Objects / Tris</span>
+            <strong style={{ fontSize: 18 }}>
+              {objects.filter((o) => o.visible).length} / {totalTriangles}
+            </strong>
           </div>
-          <div className="card" style={{ background: 'var(--bg-root)', padding: 10 }}>
+          <div className="stat-card">
             <span className="section-title">Colliders</span>
-            <strong style={{ fontSize: 20 }}>{objects.filter((o) => o.collider.type !== 'none').length}</strong>
+            <strong style={{ fontSize: 18 }}>{objects.filter((o) => o.collider.type !== 'none').length}</strong>
           </div>
-          <div className="card" style={{ background: 'var(--bg-root)', padding: 10 }}>
+          <div className="stat-card">
             <span className="section-title">PBR Textures</span>
-            <strong style={{ fontSize: 20 }}>{textures.length}</strong>
+            <strong style={{ fontSize: 18 }}>{textures.length}</strong>
           </div>
-          <div className="card" style={{ background: 'var(--bg-root)', padding: 10 }}>
+          <div className="stat-card">
             <span className="section-title">GLSL Shaders</span>
-            <strong style={{ fontSize: 20 }}>{shaders.length}</strong>
+            <strong style={{ fontSize: 18 }}>{shaders.length}</strong>
           </div>
         </div>
       </div>
@@ -102,4 +113,3 @@ export const AssetHubWorkspace: React.FC = () => {
     </div>
   );
 };
-

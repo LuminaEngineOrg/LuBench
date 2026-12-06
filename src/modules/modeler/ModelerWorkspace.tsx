@@ -1,27 +1,56 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import {
+  ArrowDownToLine,
+  ArrowUpFromLine,
   Box,
+  Compass,
   Copy,
   Eye,
   EyeOff,
   Grid3x3,
-  Move,
-  RotateCw,
+  Layers,
   Maximize2,
+  MousePointer,
+  Move,
+  Paintbrush,
+  Pentagon,
+  Redo2,
+  RotateCw,
+  Scissors,
+  SquareDashed,
+  Sun,
   Trash2,
-  Compass,
+  Undo2,
 } from 'lucide-react';
 import {
   useStudioStore,
+  type LightingPresetId,
   type PrimitiveType,
   type SceneObject,
   type ShaderAsset,
   type TextureAsset,
 } from '../../store/useStudioStore';
-import { createPrimitiveGeometry } from '../../utils/exporters';
+import { buildGeometryForObject } from '../../utils/exporters';
+import {
+  createEditableMeshFromPrimitive,
+  deleteFaces,
+  extrudeFaces,
+  getCoplanarFaceGroup,
+  getMeshStats,
+  getSelectedFaceUVTriangles,
+  insetFaces,
+  punchHoleInFaces,
+  scaleFaces,
+  simplifyMesh,
+  sliceMeshByPlane,
+  subdivideMesh,
+  type EditableMeshData,
+} from '../../utils/meshEditor';
+import { deriveNormalAndRoughnessFromCanvas } from '../../utils/proceduralTextures';
+import { ResizableLayout } from '../../components/ResizableLayout';
 
 const PRIMITIVES: { type: PrimitiveType; label: string }[] = [
   { type: 'box', label: 'Cube' },
@@ -32,6 +61,74 @@ const PRIMITIVES: { type: PrimitiveType; label: string }[] = [
   { type: 'icosahedron', label: 'Ico' },
   { type: 'plane', label: 'Plane' },
 ];
+
+const LIGHTING_CONFIGS: Record<
+  LightingPresetId,
+  {
+    label: string;
+    hemiSky: number;
+    hemiGround: number;
+    keyColor: number;
+    rimColor: number;
+    rimIntensity: number;
+    keyY: number;
+  }
+> = {
+  studio: {
+    label: 'Studio',
+    hemiSky: 0xdce8ff,
+    hemiGround: 0x262c3a,
+    keyColor: 0xffffff,
+    rimColor: 0x6ba6ff,
+    rimIntensity: 0.5,
+    keyY: 12,
+  },
+  daylight: {
+    label: 'Daylight',
+    hemiSky: 0xbfe4ff,
+    hemiGround: 0x6e6a5e,
+    keyColor: 0xfff8e6,
+    rimColor: 0x9bd0ff,
+    rimIntensity: 0.35,
+    keyY: 16,
+  },
+  sunset: {
+    label: 'Sunset',
+    hemiSky: 0xffa66b,
+    hemiGround: 0x2a1f3d,
+    keyColor: 0xff7b3b,
+    rimColor: 0xa26bff,
+    rimIntensity: 0.65,
+    keyY: 5,
+  },
+  cyber: {
+    label: 'Neon Cyber',
+    hemiSky: 0x20355c,
+    hemiGround: 0x160c24,
+    keyColor: 0x00f0ff,
+    rimColor: 0xff2ec4,
+    rimIntensity: 1.25,
+    keyY: 9,
+  },
+  noir: {
+    label: 'Dramatic Noir',
+    hemiSky: 0x4b5568,
+    hemiGround: 0x0a0c10,
+    keyColor: 0xf4f7ff,
+    rimColor: 0x3b4860,
+    rimIntensity: 0.25,
+    keyY: 14,
+  },
+  flat: {
+    label: 'Flat / Albedo',
+    hemiSky: 0xffffff,
+    hemiGround: 0xffffff,
+    keyColor: 0xffffff,
+    rimColor: 0xffffff,
+    rimIntensity: 0.1,
+    keyY: 10,
+  },
+};
 
 function createMaterialForObject(
   obj: SceneObject,
@@ -46,6 +143,7 @@ function createMaterialForObject(
         vertexShader: sh.vertexShader,
         fragmentShader: sh.fragmentShader,
         transparent: true,
+        side: THREE.DoubleSide,
         wireframe: obj.material.wireframe,
         uniforms: {
           uTime: { value: 0 },
@@ -68,14 +166,14 @@ function createMaterialForObject(
     transparent: obj.material.opacity < 1,
     wireframe: obj.material.wireframe,
     flatShading: obj.material.flatShading,
-    side: obj.primitive === 'plane' ? THREE.DoubleSide : THREE.FrontSide,
+    side: THREE.DoubleSide,
   };
 
   if (obj.material.textureId) {
     const tex = textures.find((t) => t.id === obj.material.textureId);
     const getCachedTex = (key: string, dataUrl: string, srgb: boolean) => {
       if (!dataUrl) return undefined;
-      const cacheKey = `${key}:${dataUrl.length}:${dataUrl.slice(-16)}`;
+      const cacheKey = `${key}:${dataUrl.length}:${dataUrl.slice(-20)}`;
       let cached = textureCache.get(cacheKey);
       if (!cached) {
         const loader = new THREE.TextureLoader();
@@ -99,36 +197,231 @@ function createMaterialForObject(
 
 export const ModelerWorkspace: React.FC = () => {
   const {
+    theme,
     objects,
+    undoStack,
+    redoStack,
     selectedObjectId,
+    editorMode,
     transformMode,
     showGrid,
     showAxes,
+    selectedFaceIndices,
+    selectCoplanarFaces,
+    paintColor,
+    paintSize,
+    paintOpacity,
+    paintOnlySelectedFace,
+    lightingPreset,
+    lightIntensity,
+    ambientIntensity,
+    lightAngle,
+    shadowsEnabled,
     textures,
     shaders,
+    setEditorMode,
+    setTransformMode,
+    toggleGrid,
+    toggleAxes,
+    setSelectedFaceIndices,
+    setSelectCoplanarFaces,
+    setPaintColor,
+    setPaintSize,
+    setPaintOpacity,
+    setPaintOnlySelectedFace,
+    setLightingPreset,
+    setLightIntensity,
+    setAmbientIntensity,
+    setLightAngle,
+    setShadowsEnabled,
+    undo,
+    redo,
     selectObject,
     addObject,
     duplicateObject,
     removeObject,
     updateObject,
+    updateObjectMesh,
+    setObjectSegments,
     updateObjectMaterial,
     updateObjectCollider,
-    setTransformMode,
-    toggleGrid,
-    toggleAxes,
+    ensurePaintTextureForObject,
+    updateTexture,
+    setStatusMessage,
   } = useStudioStore();
+
+  // Local modeling tool controls
+  const [extrudeDepth, setExtrudeDepth] = useState(0.35);
+  const [insetRatio, setInsetRatio] = useState(0.28);
+  const [sliceAxis, setSliceAxis] = useState<'x' | 'y' | 'z'>('y');
+  const [sliceOffset, setSliceOffset] = useState(0);
 
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const orbitRef = useRef<OrbitControls | null>(null);
   const meshMapRef = useRef<Map<string, THREE.Mesh>>(new Map());
   const textureCacheRef = useRef<Map<string, THREE.Texture>>(new Map());
   const transformControlsRef = useRef<TransformControls | null>(null);
   const gridRef = useRef<THREE.GridHelper | null>(null);
   const axesRef = useRef<THREE.AxesHelper | null>(null);
+  const highlightMeshRef = useRef<THREE.Mesh | null>(null);
+
+  // Lights refs
+  const hemiLightRef = useRef<THREE.HemisphereLight | null>(null);
+  const keyLightRef = useRef<THREE.DirectionalLight | null>(null);
+  const rimLightRef = useRef<THREE.DirectionalLight | null>(null);
+
+  // Live 3D paint session ref (keeps smooth 60fps canvas updates while dragging)
+  const paintSessionRef = useRef<{
+    active: boolean;
+    textureId: string;
+    canvas: HTMLCanvasElement;
+    ctx: CanvasRenderingContext2D;
+    canvasTex: THREE.CanvasTexture;
+    uvClipTris: Array<[[number, number], [number, number], [number, number]]> | null;
+  } | null>(null);
 
   const selectedObj = objects.find((o) => o.id === selectedObjectId) ?? null;
 
-  // Initialize Three.js viewport once
+  const getActiveEditableMesh = (obj: SceneObject): EditableMeshData =>
+    obj.customMesh ?? createEditableMeshFromPrimitive(obj.primitive, obj.segments);
+
+  const selectedMeshStats = selectedObj ? getMeshStats(getActiveEditableMesh(selectedObj)) : null;
+
+  // --- Mesh Edit Operations ---
+  const handleExtrude = (sign: 1 | -1) => {
+    if (!selectedObj || selectedFaceIndices.length === 0) {
+      setStatusMessage('Select at least one face in Edit Mode first');
+      return;
+    }
+    const base = getActiveEditableMesh(selectedObj);
+    const { mesh, newSelection } = extrudeFaces(base, selectedFaceIndices, extrudeDepth * sign);
+    updateObjectMesh(
+      selectedObj.id,
+      mesh,
+      newSelection,
+      `${sign > 0 ? 'Extruded' : 'Indented'} ${selectedFaceIndices.length} tris by ${extrudeDepth.toFixed(2)}`
+    );
+  };
+
+  const handleInset = () => {
+    if (!selectedObj || selectedFaceIndices.length === 0) {
+      setStatusMessage('Select at least one face first');
+      return;
+    }
+    const base = getActiveEditableMesh(selectedObj);
+    const { mesh, newSelection } = insetFaces(base, selectedFaceIndices, insetRatio);
+    updateObjectMesh(selectedObj.id, mesh, newSelection, `Inset face (${Math.round(insetRatio * 100)}%)`);
+  };
+
+  const handlePunchHole = () => {
+    if (!selectedObj || selectedFaceIndices.length === 0) {
+      setStatusMessage('Select at least one face to punch a hole');
+      return;
+    }
+    const base = getActiveEditableMesh(selectedObj);
+    const mesh = punchHoleInFaces(base, selectedFaceIndices, insetRatio);
+    updateObjectMesh(selectedObj.id, mesh, [], 'Punched framed hole in selected face');
+  };
+
+  const handleDeleteFaces = () => {
+    if (!selectedObj || selectedFaceIndices.length === 0) {
+      setStatusMessage('Select at least one face to delete');
+      return;
+    }
+    const base = getActiveEditableMesh(selectedObj);
+    const mesh = deleteFaces(base, selectedFaceIndices);
+    updateObjectMesh(selectedObj.id, mesh, [], `Deleted ${selectedFaceIndices.length} triangle(s)`);
+  };
+
+  const handleSubdivide = () => {
+    if (!selectedObj) return;
+    const base = getActiveEditableMesh(selectedObj);
+    const mesh = subdivideMesh(base, selectedFaceIndices);
+    const nextStats = getMeshStats(mesh);
+    updateObjectMesh(
+      selectedObj.id,
+      mesh,
+      [],
+      `Subdivided ${selectedFaceIndices.length > 0 ? 'selected face(s)' : 'mesh'} → ${nextStats.triangles} tris`
+    );
+  };
+
+  const handleSimplify = () => {
+    if (!selectedObj) return;
+    const base = getActiveEditableMesh(selectedObj);
+    const mesh = simplifyMesh(base, 0.22);
+    const nextStats = getMeshStats(mesh);
+    updateObjectMesh(selectedObj.id, mesh, [], `Simplified mesh → ${nextStats.triangles} tris`);
+  };
+
+  const handleScaleFace = (factor: number) => {
+    if (!selectedObj || selectedFaceIndices.length === 0) return;
+    const base = getActiveEditableMesh(selectedObj);
+    const mesh = scaleFaces(base, selectedFaceIndices, factor);
+    updateObjectMesh(selectedObj.id, mesh, selectedFaceIndices, `Scaled selected face (${factor}×)`);
+  };
+
+  const handleSlice = (discardHalf: boolean) => {
+    if (!selectedObj) return;
+    const base = getActiveEditableMesh(selectedObj);
+    const mesh = sliceMeshByPlane(base, sliceAxis, sliceOffset, discardHalf);
+    const nextStats = getMeshStats(mesh);
+    updateObjectMesh(
+      selectedObj.id,
+      mesh,
+      [],
+      `${discardHalf ? 'Trimmed' : 'Sliced'} along ${sliceAxis.toUpperCase()}=${sliceOffset.toFixed(2)} → ${nextStats.triangles} tris`
+    );
+  };
+
+  const handleFillSelectedFace = () => {
+    if (!selectedObj) return;
+    const tex = ensurePaintTextureForObject(selectedObj.id);
+    if (!tex) return;
+    const editable = getActiveEditableMesh(selectedObj);
+    const canvas = document.createElement('canvas');
+    canvas.width = tex.size;
+    canvas.height = tex.size;
+    const ctx = canvas.getContext('2d')!;
+
+    const img = new Image();
+    img.onload = () => {
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const tris =
+        paintOnlySelectedFace && selectedFaceIndices.length > 0
+          ? getSelectedFaceUVTriangles(editable, selectedFaceIndices)
+          : null;
+
+      ctx.save();
+      ctx.globalAlpha = paintOpacity;
+      ctx.fillStyle = paintColor;
+      if (tris && tris.length > 0) {
+        ctx.beginPath();
+        for (const [a, b, c] of tris) {
+          ctx.moveTo(a[0] * canvas.width, (1 - a[1]) * canvas.height);
+          ctx.lineTo(b[0] * canvas.width, (1 - b[1]) * canvas.height);
+          ctx.lineTo(c[0] * canvas.width, (1 - c[1]) * canvas.height);
+          ctx.closePath();
+        }
+        ctx.fill();
+      } else {
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+      }
+      ctx.restore();
+
+      const albedoDataUrl = canvas.toDataURL('image/png');
+      const derived = deriveNormalAndRoughnessFromCanvas(canvas, tex.normalStrength);
+      updateTexture(tex.id, { albedoDataUrl, ...derived });
+      setStatusMessage(
+        tris ? `Filled selected face with ${paintColor}` : `Filled entire texture with ${paintColor}`
+      );
+    };
+    img.src = tex.albedoDataUrl;
+  };
+
+  // --- Initialize Three.js Viewport ---
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
@@ -151,20 +444,24 @@ export const ModelerWorkspace: React.FC = () => {
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.appendChild(renderer.domElement);
+    rendererRef.current = renderer;
 
-    // Studio lighting
-    const hemi = new THREE.HemisphereLight(0xdce8ff, 0x1d2230, 0.75);
+    // Lights
+    const hemi = new THREE.HemisphereLight(0xdce8ff, 0x262c3a, 0.75);
     scene.add(hemi);
+    hemiLightRef.current = hemi;
 
     const keyLight = new THREE.DirectionalLight(0xffffff, 1.35);
-    keyLight.position.set(8, 14, 9);
+    keyLight.position.set(8, 12, 8);
     keyLight.castShadow = true;
     keyLight.shadow.mapSize.set(1024, 1024);
     scene.add(keyLight);
+    keyLightRef.current = keyLight;
 
-    const rimLight = new THREE.DirectionalLight(0x6ba6ff, 0.45);
+    const rimLight = new THREE.DirectionalLight(0x6ba6ff, 0.5);
     rimLight.position.set(-8, 6, -8);
     scene.add(rimLight);
+    rimLightRef.current = rimLight;
 
     const grid = new THREE.GridHelper(24, 24, 0x3b455a, 0x222733);
     scene.add(grid);
@@ -174,13 +471,34 @@ export const ModelerWorkspace: React.FC = () => {
     scene.add(axes);
     axesRef.current = axes;
 
+    // Face selection highlight overlay mesh
+    const highlightMat = new THREE.MeshBasicMaterial({
+      color: 0xff9f1c,
+      transparent: true,
+      opacity: 0.48,
+      side: THREE.DoubleSide,
+      depthTest: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const highlightMesh = new THREE.Mesh(new THREE.BufferGeometry(), highlightMat);
+    highlightMesh.visible = false;
+    highlightMesh.renderOrder = 10;
+    scene.add(highlightMesh);
+    highlightMeshRef.current = highlightMesh;
+
     const orbit = new OrbitControls(camera, renderer.domElement);
     orbit.enableDamping = true;
     orbit.dampingFactor = 0.08;
+    orbitRef.current = orbit;
 
     const tControls = new TransformControls(camera, renderer.domElement);
     tControls.addEventListener('dragging-changed', (e) => {
       orbit.enabled = !e.value;
+    });
+    tControls.addEventListener('mouseDown', () => {
+      useStudioStore.getState().pushUndoSnapshot();
     });
     tControls.addEventListener('objectChange', () => {
       const attached = tControls.object;
@@ -208,27 +526,190 @@ export const ModelerWorkspace: React.FC = () => {
     scene.add(tControls.getHelper());
     transformControlsRef.current = tControls;
 
-    // Click to pick mesh via Raycaster
+    // --- Raycasting for Object Selection, Face Selection, and 3D Face Painting ---
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
-    const onPointerDown = (ev: PointerEvent) => {
-      if (ev.button !== 0 || tControls.dragging) return;
+
+    const getHitOnMeshes = (ev: PointerEvent, targetMesh?: THREE.Mesh | null) => {
       const rect = renderer.domElement.getBoundingClientRect();
       pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
       pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointer, camera);
-      const meshes = Array.from(meshMapRef.current.values()).filter((m) => m.visible);
-      const hits = raycaster.intersectObjects(meshes, false);
-      if (hits.length > 0) {
-        const hitId = hits[0].object.userData.studioId as string | undefined;
-        if (hitId) useStudioStore.getState().selectObject(hitId);
+      const list = targetMesh
+        ? [targetMesh]
+        : Array.from(meshMapRef.current.values()).filter((m) => m.visible);
+      const hits = raycaster.intersectObjects(list, false);
+      return hits[0] ?? null;
+    };
+
+    const drawBrushDab = (uv: THREE.Vector2) => {
+      const session = paintSessionRef.current;
+      if (!session) return;
+      const { canvas, ctx, canvasTex, uvClipTris } = session;
+      const st = useStudioStore.getState();
+
+      const px = uv.x * canvas.width;
+      const py = (1 - uv.y) * canvas.height;
+
+      ctx.save();
+      if (uvClipTris && uvClipTris.length > 0) {
+        ctx.beginPath();
+        for (const [a, b, c] of uvClipTris) {
+          ctx.moveTo(a[0] * canvas.width, (1 - a[1]) * canvas.height);
+          ctx.lineTo(b[0] * canvas.width, (1 - b[1]) * canvas.height);
+          ctx.lineTo(c[0] * canvas.width, (1 - c[1]) * canvas.height);
+          ctx.closePath();
+        }
+        ctx.clip();
+      }
+      ctx.globalAlpha = st.paintOpacity;
+      ctx.fillStyle = st.paintColor;
+      ctx.beginPath();
+      ctx.arc(px, py, st.paintSize / 2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      canvasTex.needsUpdate = true;
+    };
+
+    const beginPaintStroke = (obj: SceneObject, mesh: THREE.Mesh, hit: THREE.Intersection) => {
+      const st = useStudioStore.getState();
+      const tex = st.ensurePaintTextureForObject(obj.id);
+      if (!tex || !hit.uv) return;
+
+      const editable = obj.customMesh ?? createEditableMeshFromPrimitive(obj.primitive, obj.segments);
+      let activeFaces = st.selectedFaceIndices;
+
+      // Auto-select the clicked face if "Lock to Selected Face" is ON and no face is selected
+      if (st.paintOnlySelectedFace && activeFaces.length === 0 && hit.faceIndex !== undefined && hit.faceIndex !== null) {
+        activeFaces = getCoplanarFaceGroup(editable, hit.faceIndex, st.selectCoplanarFaces);
+        st.setSelectedFaceIndices(activeFaces);
+      }
+
+      const uvClipTris =
+        st.paintOnlySelectedFace && activeFaces.length > 0
+          ? getSelectedFaceUVTriangles(editable, activeFaces)
+          : null;
+
+      const canvas = document.createElement('canvas');
+      canvas.width = tex.size;
+      canvas.height = tex.size;
+      const ctx = canvas.getContext('2d')!;
+
+      const canvasTex = new THREE.CanvasTexture(canvas);
+      canvasTex.colorSpace = THREE.SRGBColorSpace;
+      canvasTex.wrapS = THREE.RepeatWrapping;
+      canvasTex.wrapT = THREE.RepeatWrapping;
+
+      paintSessionRef.current = {
+        active: true,
+        textureId: tex.id,
+        canvas,
+        ctx,
+        canvasTex,
+        uvClipTris,
+      };
+      orbit.enabled = false;
+
+      const img = new Image();
+      img.onload = () => {
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        if (mesh.material instanceof THREE.MeshStandardMaterial) {
+          mesh.material.map = canvasTex;
+          mesh.material.needsUpdate = true;
+        }
+        if (hit.uv) drawBrushDab(hit.uv);
+      };
+      img.src = tex.albedoDataUrl;
+    };
+
+    const onPointerDown = (ev: PointerEvent) => {
+      if (ev.button !== 0 || tControls.dragging) return;
+      const st = useStudioStore.getState();
+
+      if (st.editorMode === 'object') {
+        const hit = getHitOnMeshes(ev);
+        if (hit) {
+          const hitId = hit.object.userData.studioId as string | undefined;
+          if (hitId) st.selectObject(hitId);
+        }
+        return;
+      }
+
+      const currentObj = st.objects.find((o) => o.id === st.selectedObjectId);
+      const currentMesh = st.selectedObjectId ? meshMapRef.current.get(st.selectedObjectId) : null;
+      if (!currentObj || !currentMesh) return;
+
+      const hit = getHitOnMeshes(ev, currentMesh);
+      if (!hit || hit.faceIndex === undefined || hit.faceIndex === null) return;
+
+      const editable =
+        currentObj.customMesh ?? createEditableMeshFromPrimitive(currentObj.primitive, currentObj.segments);
+
+      if (st.editorMode === 'edit' || (st.editorMode === 'paint' && ev.shiftKey)) {
+        const group = getCoplanarFaceGroup(editable, hit.faceIndex, st.selectCoplanarFaces);
+        if (ev.shiftKey && st.editorMode === 'edit') {
+          const merged = new Set(st.selectedFaceIndices);
+          const allSelected = group.every((i) => merged.has(i));
+          for (const i of group) {
+            if (allSelected) merged.delete(i);
+            else merged.add(i);
+          }
+          st.setSelectedFaceIndices(Array.from(merged));
+        } else {
+          st.setSelectedFaceIndices(group);
+        }
+        return;
+      }
+
+      if (st.editorMode === 'paint') {
+        beginPaintStroke(currentObj, currentMesh, hit);
       }
     };
+
+    const onPointerMove = (ev: PointerEvent) => {
+      const session = paintSessionRef.current;
+      if (!session || !session.active) return;
+      const st = useStudioStore.getState();
+      const currentMesh = st.selectedObjectId ? meshMapRef.current.get(st.selectedObjectId) : null;
+      if (!currentMesh) return;
+      const hit = getHitOnMeshes(ev, currentMesh);
+      if (!hit || !hit.uv) return;
+      drawBrushDab(hit.uv);
+    };
+
+    const onPointerUp = () => {
+      const session = paintSessionRef.current;
+      if (!session || !session.active) return;
+      session.active = false;
+      orbit.enabled = true;
+
+      const st = useStudioStore.getState();
+      const tex = st.textures.find((t) => t.id === session.textureId);
+      const albedoDataUrl = session.canvas.toDataURL('image/png');
+      const derived = deriveNormalAndRoughnessFromCanvas(session.canvas, tex?.normalStrength ?? 2.0);
+      st.updateTexture(session.textureId, { albedoDataUrl, ...derived });
+      session.canvasTex.dispose();
+      paintSessionRef.current = null;
+    };
+
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
 
     const onKeyDown = (ev: KeyboardEvent) => {
       const target = ev.target as HTMLElement | null;
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
+        ev.preventDefault();
+        if (ev.shiftKey) useStudioStore.getState().redo();
+        else useStudioStore.getState().undo();
+        return;
+      }
+      if (ev.key === '1') useStudioStore.getState().setEditorMode('object');
+      if (ev.key === '2') useStudioStore.getState().setEditorMode('edit');
+      if (ev.key === '3') useStudioStore.getState().setEditorMode('paint');
       if (ev.key === 'g' || ev.key === 'G') useStudioStore.getState().setTransformMode('translate');
       if (ev.key === 'r' || ev.key === 'R') useStudioStore.getState().setTransformMode('rotate');
       if (ev.key === 's' || ev.key === 'S') useStudioStore.getState().setTransformMode('scale');
@@ -263,9 +744,13 @@ export const ModelerWorkspace: React.FC = () => {
       cancelAnimationFrame(rafId);
       resizeObserver.disconnect();
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       tControls.dispose();
       orbit.dispose();
+      highlightMesh.geometry.dispose();
+      highlightMat.dispose();
       renderer.dispose();
       meshMapRef.current.forEach((m) => {
         m.geometry.dispose();
@@ -280,7 +765,54 @@ export const ModelerWorkspace: React.FC = () => {
     };
   }, []);
 
-  // Sync scene objects, materials, and gizmo attachment
+  // --- Sync Lighting & Theme-Adaptive Grid ---
+  useEffect(() => {
+    const cfg = LIGHTING_CONFIGS[lightingPreset];
+    const rad = THREE.MathUtils.degToRad(lightAngle);
+    const radius = 12;
+
+    if (hemiLightRef.current) {
+      hemiLightRef.current.color.setHex(cfg.hemiSky);
+      hemiLightRef.current.groundColor.setHex(cfg.hemiGround);
+      hemiLightRef.current.intensity = ambientIntensity;
+    }
+    if (keyLightRef.current) {
+      keyLightRef.current.color.setHex(cfg.keyColor);
+      keyLightRef.current.intensity = lightIntensity;
+      keyLightRef.current.position.set(Math.cos(rad) * radius, cfg.keyY, Math.sin(rad) * radius);
+      keyLightRef.current.castShadow = shadowsEnabled;
+    }
+    if (rimLightRef.current) {
+      rimLightRef.current.color.setHex(cfg.rimColor);
+      rimLightRef.current.intensity = cfg.rimIntensity;
+      rimLightRef.current.position.set(-Math.cos(rad) * radius, 6, -Math.sin(rad) * radius);
+    }
+    if (rendererRef.current) {
+      rendererRef.current.shadowMap.enabled = shadowsEnabled;
+    }
+  }, [lightingPreset, lightIntensity, ambientIntensity, lightAngle, shadowsEnabled]);
+
+  useEffect(() => {
+    const scene = sceneRef.current;
+    if (!scene) return;
+    if (gridRef.current) {
+      scene.remove(gridRef.current);
+      gridRef.current.geometry.dispose();
+      (gridRef.current.material as THREE.Material).dispose();
+    }
+    const centerColor = theme === 'light' ? 0x7c8aa3 : 0x3b455a;
+    const gridColor = theme === 'light' ? 0xb8c3d6 : 0x222733;
+    const nextGrid = new THREE.GridHelper(24, 24, centerColor, gridColor);
+    nextGrid.visible = showGrid;
+    scene.add(nextGrid);
+    gridRef.current = nextGrid;
+  }, [theme, showGrid]);
+
+  useEffect(() => {
+    if (axesRef.current) axesRef.current.visible = showAxes;
+  }, [showAxes]);
+
+  // --- Sync Scene Meshes, Materials, and Gizmos ---
   useEffect(() => {
     const scene = sceneRef.current;
     const tControls = transformControlsRef.current;
@@ -299,19 +831,30 @@ export const ModelerWorkspace: React.FC = () => {
 
     for (const obj of objects) {
       let mesh = meshMapRef.current.get(obj.id);
+      const nextGeo = buildGeometryForObject(obj);
+      const nextMat = createMaterialForObject(obj, textures, shaders, textureCacheRef.current);
+
       if (!mesh) {
-        const geo = createPrimitiveGeometry(obj.primitive);
-        const mat = createMaterialForObject(obj, textures, shaders, textureCacheRef.current);
-        mesh = new THREE.Mesh(geo, mat);
+        mesh = new THREE.Mesh(nextGeo, nextMat);
         mesh.castShadow = true;
         mesh.receiveShadow = true;
         mesh.userData.studioId = obj.id;
         scene.add(mesh);
         meshMapRef.current.set(obj.id, mesh);
       } else {
-        const oldMat = mesh.material as THREE.Material;
-        mesh.material = createMaterialForObject(obj, textures, shaders, textureCacheRef.current);
-        oldMat.dispose();
+        mesh.geometry.dispose();
+        mesh.geometry = nextGeo;
+        (mesh.material as THREE.Material).dispose();
+        mesh.material = nextMat;
+      }
+
+      if (
+        paintSessionRef.current?.active &&
+        obj.id === selectedObjectId &&
+        mesh.material instanceof THREE.MeshStandardMaterial
+      ) {
+        mesh.material.map = paintSessionRef.current.canvasTex;
+        mesh.material.needsUpdate = true;
       }
 
       mesh.visible = obj.visible;
@@ -327,12 +870,61 @@ export const ModelerWorkspace: React.FC = () => {
     }
 
     const selectedMesh = selectedObjectId ? meshMapRef.current.get(selectedObjectId) : null;
-    if (selectedMesh && selectedMesh.visible) {
+    if (selectedMesh && selectedMesh.visible && editorMode === 'object') {
       tControls.attach(selectedMesh);
     } else {
       tControls.detach();
     }
-  }, [objects, selectedObjectId, textures, shaders]);
+  }, [objects, selectedObjectId, textures, shaders, editorMode]);
+
+  // --- Sync Face Selection Highlight Mesh ---
+  useEffect(() => {
+    const hl = highlightMeshRef.current;
+    if (!hl) return;
+
+    if (
+      !selectedObj ||
+      !selectedObj.visible ||
+      selectedFaceIndices.length === 0 ||
+      editorMode === 'object'
+    ) {
+      hl.visible = false;
+      return;
+    }
+
+    const editable = getActiveEditableMesh(selectedObj);
+    const triCount = Math.floor(editable.positions.length / 9);
+    const hlPositions: number[] = [];
+
+    for (const idx of selectedFaceIndices) {
+      if (idx < 0 || idx >= triCount) continue;
+      const b = idx * 9;
+      for (let k = 0; k < 9; k++) {
+        hlPositions.push(editable.positions[b + k]);
+      }
+    }
+
+    if (hlPositions.length === 0) {
+      hl.visible = false;
+      return;
+    }
+
+    hl.geometry.dispose();
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(hlPositions, 3));
+    hl.geometry = geo;
+    hl.position.set(selectedObj.position.x, selectedObj.position.y, selectedObj.position.z);
+    hl.rotation.set(
+      THREE.MathUtils.degToRad(selectedObj.rotation.x),
+      THREE.MathUtils.degToRad(selectedObj.rotation.y),
+      THREE.MathUtils.degToRad(selectedObj.rotation.z)
+    );
+    hl.scale.set(selectedObj.scale.x, selectedObj.scale.y, selectedObj.scale.z);
+    (hl.material as THREE.MeshBasicMaterial).color.setHex(
+      editorMode === 'paint' ? 0x38e8ff : 0xff9f1c
+    );
+    hl.visible = true;
+  }, [selectedObj, selectedFaceIndices, editorMode]);
 
   useEffect(() => {
     if (transformControlsRef.current) {
@@ -340,320 +932,675 @@ export const ModelerWorkspace: React.FC = () => {
     }
   }, [transformMode]);
 
-  useEffect(() => {
-    if (gridRef.current) gridRef.current.visible = showGrid;
-    if (axesRef.current) axesRef.current.visible = showAxes;
-  }, [showGrid, showAxes]);
-
-  return (
-    <div className="split-3">
-      {/* Left Panel: Outliner & Add Primitives */}
-      <aside className="panel">
-        <div className="panel-header">
-          <span>Scene Outliner</span>
-          <span>{objects.length}</span>
+  // --- Panel Contents ---
+  const leftContent = (
+    <>
+      <div>
+        <div className="section-title">Add Primitive</div>
+        <div className="primitive-grid">
+          {PRIMITIVES.map((p) => (
+            <button key={p.type} className="btn sm" onClick={() => addObject(p.type)}>
+              <Box size={12} />
+              {p.label}
+            </button>
+          ))}
         </div>
-        <div className="panel-body">
-          <div>
-            <div className="section-title">Add Primitive</div>
-            <div className="primitive-grid">
-              {PRIMITIVES.map((p) => (
-                <button key={p.type} className="btn sm" onClick={() => addObject(p.type)}>
-                  <Box size={12} />
-                  {p.label}
-                </button>
-              ))}
-            </div>
-          </div>
+      </div>
 
-          <div>
-            <div className="section-title">Objects</div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              {objects.map((obj) => (
-                <div
-                  key={obj.id}
-                  className={`list-item ${obj.id === selectedObjectId ? 'selected' : ''}`}
-                  onClick={() => selectObject(obj.id)}
+      <div className="divider" />
+
+      <div>
+        <div className="section-title">Objects ({objects.length})</div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          {objects.map((obj) => (
+            <div
+              key={obj.id}
+              className={`list-item ${obj.id === selectedObjectId ? 'selected' : ''}`}
+              onClick={() => selectObject(obj.id)}
+            >
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {obj.name}
+              </span>
+              <div style={{ display: 'flex', gap: 3 }}>
+                <button
+                  className="btn icon-only"
+                  title="Toggle Visibility"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    updateObject(obj.id, { visible: !obj.visible });
+                  }}
                 >
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {obj.name}
-                  </span>
-                  <div style={{ display: 'flex', gap: 4 }}>
-                    <button
-                      className="btn sm"
-                      title="Toggle Visibility"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        updateObject(obj.id, { visible: !obj.visible });
-                      }}
-                    >
-                      {obj.visible ? <Eye size={12} /> : <EyeOff size={12} />}
-                    </button>
-                    <button
-                      className="btn sm"
-                      title="Duplicate"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        duplicateObject(obj.id);
-                      }}
-                    >
-                      <Copy size={12} />
-                    </button>
-                    <button
-                      className="btn sm danger"
-                      title="Delete"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        removeObject(obj.id);
-                      }}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                </div>
-              ))}
+                  {obj.visible ? <Eye size={12} /> : <EyeOff size={12} />}
+                </button>
+                <button
+                  className="btn icon-only"
+                  title="Duplicate"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    duplicateObject(obj.id);
+                  }}
+                >
+                  <Copy size={12} />
+                </button>
+                <button
+                  className="btn icon-only danger"
+                  title="Delete"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    removeObject(obj.id);
+                  }}
+                >
+                  <Trash2 size={12} />
+                </button>
+              </div>
             </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="divider" />
+
+      <div>
+        <div className="section-title">Lighting Studio</div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="field-row">
+            <label>Preset</label>
+            <select
+              style={{ width: 135 }}
+              value={lightingPreset}
+              onChange={(e) => setLightingPreset(e.target.value as LightingPresetId)}
+            >
+              {(Object.keys(LIGHTING_CONFIGS) as LightingPresetId[]).map((id) => (
+                <option key={id} value={id}>
+                  {LIGHTING_CONFIGS[id].label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="field-row">
+            <label>Key Light ({lightIntensity.toFixed(2)})</label>
+            <input
+              type="range"
+              min={0}
+              max={3}
+              step={0.05}
+              value={lightIntensity}
+              onChange={(e) => setLightIntensity(Number(e.target.value))}
+            />
+          </div>
+          <div className="field-row">
+            <label>Ambient ({ambientIntensity.toFixed(2)})</label>
+            <input
+              type="range"
+              min={0}
+              max={2.5}
+              step={0.05}
+              value={ambientIntensity}
+              onChange={(e) => setAmbientIntensity(Number(e.target.value))}
+            />
+          </div>
+          <div className="field-row">
+            <label>Angle ({lightAngle}°)</label>
+            <input
+              type="range"
+              min={0}
+              max={360}
+              step={5}
+              value={lightAngle}
+              onChange={(e) => setLightAngle(Number(e.target.value))}
+            />
+          </div>
+          <div className="field-row">
+            <label>Cast Shadows</label>
+            <input
+              type="checkbox"
+              checked={shadowsEnabled}
+              onChange={(e) => setShadowsEnabled(e.target.checked)}
+            />
           </div>
         </div>
-      </aside>
+      </div>
+    </>
+  );
 
-      {/* Center: 3D Viewport */}
-      <section className="viewport-wrap">
-        <div className="viewport-toolbar">
+  const centerContent = (
+    <section className="viewport-wrap">
+      <div className="viewport-toolbar">
+        {/* Mode Switcher */}
+        <div className="toolbar-group">
           <button
-            className={`btn sm ${transformMode === 'translate' ? 'active' : ''}`}
-            onClick={() => setTransformMode('translate')}
-            title="Move (G)"
+            className={`btn sm ${editorMode === 'object' ? 'primary' : ''}`}
+            onClick={() => setEditorMode('object')}
+            title="Object Mode (1)"
           >
-            <Move size={13} /> Move
-          </button>
-          <button
-            className={`btn sm ${transformMode === 'rotate' ? 'active' : ''}`}
-            onClick={() => setTransformMode('rotate')}
-            title="Rotate (R)"
-          >
-            <RotateCw size={13} /> Rotate
+            <MousePointer size={13} /> Object
           </button>
           <button
-            className={`btn sm ${transformMode === 'scale' ? 'active' : ''}`}
-            onClick={() => setTransformMode('scale')}
-            title="Scale (S)"
+            className={`btn sm ${editorMode === 'edit' ? 'primary' : ''}`}
+            onClick={() => setEditorMode('edit')}
+            title="Polygon Edit Mode (2)"
           >
-            <Maximize2 size={13} /> Scale
+            <Pentagon size={13} /> Edit Mesh
           </button>
-          <button className={`btn sm ${showGrid ? 'active' : ''}`} onClick={toggleGrid} title="Toggle Grid">
-            <Grid3x3 size={13} />
-          </button>
-          <button className={`btn sm ${showAxes ? 'active' : ''}`} onClick={toggleAxes} title="Toggle Axes">
-            <Compass size={13} />
+          <button
+            className={`btn sm ${editorMode === 'paint' ? 'primary' : ''}`}
+            onClick={() => setEditorMode('paint')}
+            title="3D Face Paint Mode (3)"
+          >
+            <Paintbrush size={13} /> Face Paint
           </button>
         </div>
-        <div ref={mountRef} style={{ width: '100%', height: '100%' }} />
-      </section>
 
-      {/* Right Panel: Inspector */}
-      <aside className="panel right">
-        <div className="panel-header">
-          <span>Inspector</span>
-          <span>{selectedObj ? selectedObj.primitive.toUpperCase() : 'NONE'}</span>
-        </div>
-        <div className="panel-body">
-          {!selectedObj ? (
-            <div style={{ color: 'var(--text-muted)' }}>Select an object in the viewport or outliner.</div>
-          ) : (
+        {/* Transform / Undo / Viewport toggles */}
+        <div className="toolbar-group">
+          {editorMode === 'object' && (
             <>
-              <div>
-                <div className="section-title">Object</div>
-                <input
-                  type="text"
-                  value={selectedObj.name}
-                  onChange={(e) => updateObject(selectedObj.id, { name: e.target.value })}
-                />
-              </div>
-
-              <div>
-                <div className="section-title">Position (X / Y / Z)</div>
-                <div className="vec3-grid">
-                  {(['x', 'y', 'z'] as const).map((axis) => (
-                    <input
-                      key={axis}
-                      type="number"
-                      step={0.1}
-                      value={selectedObj.position[axis]}
-                      onChange={(e) =>
-                        updateObject(selectedObj.id, {
-                          position: { ...selectedObj.position, [axis]: Number(e.target.value) || 0 },
-                        })
-                      }
-                    />
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <div className="section-title">Rotation Deg (X / Y / Z)</div>
-                <div className="vec3-grid">
-                  {(['x', 'y', 'z'] as const).map((axis) => (
-                    <input
-                      key={axis}
-                      type="number"
-                      step={5}
-                      value={selectedObj.rotation[axis]}
-                      onChange={(e) =>
-                        updateObject(selectedObj.id, {
-                          rotation: { ...selectedObj.rotation, [axis]: Number(e.target.value) || 0 },
-                        })
-                      }
-                    />
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <div className="section-title">Scale (X / Y / Z)</div>
-                <div className="vec3-grid">
-                  {(['x', 'y', 'z'] as const).map((axis) => (
-                    <input
-                      key={axis}
-                      type="number"
-                      step={0.1}
-                      value={selectedObj.scale[axis]}
-                      onChange={(e) =>
-                        updateObject(selectedObj.id, {
-                          scale: { ...selectedObj.scale, [axis]: Math.max(0.05, Number(e.target.value) || 0.05) },
-                        })
-                      }
-                    />
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <div className="section-title">PBR Material & Shaders</div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div className="field-row">
-                    <label>Base Color</label>
-                    <input
-                      type="color"
-                      value={selectedObj.material.color}
-                      onChange={(e) => updateObjectMaterial(selectedObj.id, { color: e.target.value })}
-                    />
-                  </div>
-                  <div className="field-row">
-                    <label>Roughness ({selectedObj.material.roughness.toFixed(2)})</label>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.01}
-                      value={selectedObj.material.roughness}
-                      onChange={(e) =>
-                        updateObjectMaterial(selectedObj.id, { roughness: Number(e.target.value) })
-                      }
-                    />
-                  </div>
-                  <div className="field-row">
-                    <label>Metalness ({selectedObj.material.metalness.toFixed(2)})</label>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.01}
-                      value={selectedObj.material.metalness}
-                      onChange={(e) =>
-                        updateObjectMaterial(selectedObj.id, { metalness: Number(e.target.value) })
-                      }
-                    />
-                  </div>
-                  <div className="field-row">
-                    <label>Texture Map</label>
-                    <select
-                      style={{ width: 145 }}
-                      value={selectedObj.material.textureId ?? ''}
-                      onChange={(e) =>
-                        updateObjectMaterial(selectedObj.id, {
-                          textureId: e.target.value || null,
-                          shaderId: e.target.value ? null : selectedObj.material.shaderId,
-                        })
-                      }
-                    >
-                      <option value="">None (Solid PBR)</option>
-                      {textures.map((t) => (
-                        <option key={t.id} value={t.id}>
-                          {t.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="field-row">
-                    <label>Custom Shader</label>
-                    <select
-                      style={{ width: 145 }}
-                      value={selectedObj.material.shaderId ?? ''}
-                      onChange={(e) =>
-                        updateObjectMaterial(selectedObj.id, { shaderId: e.target.value || null })
-                      }
-                    >
-                      <option value="">Standard PBR</option>
-                      {shaders.map((sh) => (
-                        <option key={sh.id} value={sh.id}>
-                          {sh.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="field-row">
-                    <label>Wireframe</label>
-                    <input
-                      type="checkbox"
-                      checked={selectedObj.material.wireframe}
-                      onChange={(e) => updateObjectMaterial(selectedObj.id, { wireframe: e.target.checked })}
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div>
-                <div className="section-title">LuminaEngine Physics</div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div className="field-row">
-                    <label>Collider</label>
-                    <select
-                      style={{ width: 145 }}
-                      value={selectedObj.collider.type}
-                      onChange={(e) =>
-                        updateObjectCollider(selectedObj.id, {
-                          type: e.target.value as 'none' | 'box' | 'sphere',
-                        })
-                      }
-                    >
-                      <option value="none">None</option>
-                      <option value="box">BoxCollider</option>
-                      <option value="sphere">SphereCollider</option>
-                    </select>
-                  </div>
-                  <div className="field-row">
-                    <label>RigidBody</label>
-                    <select
-                      style={{ width: 145 }}
-                      value={selectedObj.collider.bodyType}
-                      onChange={(e) =>
-                        updateObjectCollider(selectedObj.id, {
-                          bodyType: e.target.value as 'static' | 'dynamic',
-                        })
-                      }
-                    >
-                      <option value="dynamic">Dynamic</option>
-                      <option value="static">Static</option>
-                    </select>
-                  </div>
-                </div>
-              </div>
+              <button
+                className={`btn sm ${transformMode === 'translate' ? 'active' : ''}`}
+                onClick={() => setTransformMode('translate')}
+                title="Move (G)"
+              >
+                <Move size={13} />
+              </button>
+              <button
+                className={`btn sm ${transformMode === 'rotate' ? 'active' : ''}`}
+                onClick={() => setTransformMode('rotate')}
+                title="Rotate (R)"
+              >
+                <RotateCw size={13} />
+              </button>
+              <button
+                className={`btn sm ${transformMode === 'scale' ? 'active' : ''}`}
+                onClick={() => setTransformMode('scale')}
+                title="Scale (S)"
+              >
+                <Maximize2 size={13} />
+              </button>
             </>
           )}
+          <button
+            className="btn sm"
+            disabled={undoStack.length === 0}
+            onClick={undo}
+            title="Undo (Ctrl+Z)"
+          >
+            <Undo2 size={13} />
+          </button>
+          <button
+            className="btn sm"
+            disabled={redoStack.length === 0}
+            onClick={redo}
+            title="Redo (Ctrl+Shift+Z)"
+          >
+            <Redo2 size={13} />
+          </button>
+          <button className={`btn sm ${showGrid ? 'active' : ''}`} onClick={toggleGrid} title="Grid">
+            <Grid3x3 size={13} />
+          </button>
+          <button className={`btn sm ${showAxes ? 'active' : ''}`} onClick={toggleAxes} title="Axes">
+            <Compass size={13} />
+          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, paddingLeft: 4 }}>
+            <Sun size={13} style={{ color: 'var(--text-muted)' }} />
+            <select
+              style={{ width: 108, padding: '3px 5px', fontSize: 11 }}
+              value={lightingPreset}
+              onChange={(e) => setLightingPreset(e.target.value as LightingPresetId)}
+              title="Lighting Preset"
+            >
+              {(Object.keys(LIGHTING_CONFIGS) as LightingPresetId[]).map((id) => (
+                <option key={id} value={id}>
+                  {LIGHTING_CONFIGS[id].label}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
-      </aside>
-    </div>
+      </div>
+
+      {/* Bottom HUD Stats */}
+      {selectedObj && selectedMeshStats && (
+        <div className="viewport-hud">
+          <span>
+            Mesh: <strong>{selectedObj.name}</strong>
+          </span>
+          <span>
+            Tris: <strong>{selectedMeshStats.triangles}</strong>
+          </span>
+          <span>
+            Verts: <strong>{selectedMeshStats.vertices}</strong>
+          </span>
+          {selectedFaceIndices.length > 0 && (
+            <span>
+              Selected Faces: <strong>{selectedFaceIndices.length}</strong>
+            </span>
+          )}
+        </div>
+      )}
+
+      <div
+        ref={mountRef}
+        style={{
+          width: '100%',
+          height: '100%',
+          cursor: editorMode === 'paint' ? 'crosshair' : 'default',
+        }}
+      />
+    </section>
+  );
+
+  const rightContent = !selectedObj ? (
+    <div style={{ color: 'var(--text-muted)' }}>Select an object in the viewport or outliner.</div>
+  ) : (
+    <>
+      <div>
+        <div className="section-title">Object</div>
+        <input
+          type="text"
+          value={selectedObj.name}
+          onChange={(e) => updateObject(selectedObj.id, { name: e.target.value })}
+        />
+      </div>
+
+      {/* EDIT MESH TOOLS (shown prominently in Edit Mode, or always accessible) */}
+      {editorMode === 'edit' && (
+        <>
+          <div className="card" style={{ padding: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span className="section-title" style={{ margin: 0 }}>
+                Polygon Modeling
+              </span>
+              <span className="badge-pill">{selectedMeshStats?.triangles ?? 0} tris</span>
+            </div>
+
+            <div className="field-row">
+              <label>Select Coplanar Quad</label>
+              <input
+                type="checkbox"
+                checked={selectCoplanarFaces}
+                onChange={(e) => setSelectCoplanarFaces(e.target.checked)}
+              />
+            </div>
+
+            <div className="field-row">
+              <label>Base Segments ({selectedObj.segments})</label>
+              <input
+                type="range"
+                min={1}
+                max={12}
+                step={1}
+                value={selectedObj.segments}
+                onChange={(e) => setObjectSegments(selectedObj.id, Number(e.target.value))}
+              />
+            </div>
+
+            <div className="tool-grid">
+              <button className="btn sm" onClick={handleSubdivide} title="Subdivide selected faces or whole mesh (4x)">
+                <Layers size={12} /> Subdivide ×4
+              </button>
+              <button className="btn sm" onClick={handleSimplify} title="Reduce polygon count">
+                Simplify −
+              </button>
+            </div>
+
+            <div className="divider" />
+
+            <div className="field-row">
+              <label>Extrude Depth ({extrudeDepth.toFixed(2)})</label>
+              <input
+                type="range"
+                min={0.05}
+                max={1.5}
+                step={0.05}
+                value={extrudeDepth}
+                onChange={(e) => setExtrudeDepth(Number(e.target.value))}
+              />
+            </div>
+            <div className="tool-grid">
+              <button className="btn sm primary" onClick={() => handleExtrude(1)}>
+                <ArrowUpFromLine size={12} /> Extrude +
+              </button>
+              <button className="btn sm primary" onClick={() => handleExtrude(-1)}>
+                <ArrowDownToLine size={12} /> Indent −
+              </button>
+            </div>
+
+            <div className="field-row">
+              <label>Inset / Hole ({Math.round(insetRatio * 100)}%)</label>
+              <input
+                type="range"
+                min={0.1}
+                max={0.75}
+                step={0.05}
+                value={insetRatio}
+                onChange={(e) => setInsetRatio(Number(e.target.value))}
+              />
+            </div>
+            <div className="tool-grid">
+              <button className="btn sm" onClick={handleInset}>
+                <SquareDashed size={12} /> Inset
+              </button>
+              <button className="btn sm danger" onClick={handlePunchHole}>
+                Punch Hole
+              </button>
+              <button className="btn sm" onClick={() => handleScaleFace(0.8)}>
+                Taper −
+              </button>
+              <button className="btn sm" onClick={() => handleScaleFace(1.25)}>
+                Flare +
+              </button>
+            </div>
+
+            <button className="btn sm danger" onClick={handleDeleteFaces}>
+              <Trash2 size={12} /> Delete Selected Face(s)
+            </button>
+
+            <div className="divider" />
+            <div className="section-title" style={{ margin: 0 }}>
+              Knife / Plane Slice
+            </div>
+            <div className="field-row">
+              <label>Axis / Offset</label>
+              <div style={{ display: 'flex', gap: 5, width: 145 }}>
+                <select
+                  style={{ width: 55 }}
+                  value={sliceAxis}
+                  onChange={(e) => setSliceAxis(e.target.value as 'x' | 'y' | 'z')}
+                >
+                  <option value="x">X</option>
+                  <option value="y">Y</option>
+                  <option value="z">Z</option>
+                </select>
+                <input
+                  type="number"
+                  step={0.1}
+                  value={sliceOffset}
+                  onChange={(e) => setSliceOffset(Number(e.target.value) || 0)}
+                />
+              </div>
+            </div>
+            <div className="tool-grid">
+              <button className="btn sm" onClick={() => handleSlice(false)}>
+                <Scissors size={12} /> Bisect Cut
+              </button>
+              <button className="btn sm danger" onClick={() => handleSlice(true)}>
+                <Scissors size={12} /> Trim Half
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* 3D FACE PAINT TOOLS */}
+      {editorMode === 'paint' && (
+        <div className="card" style={{ padding: 10 }}>
+          <div className="section-title" style={{ margin: 0 }}>
+            3D Face Painting
+          </div>
+          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+            Drag LMB on mesh to paint. <b>Shift+Click</b> picks another face. Drag RMB to orbit.
+          </div>
+          <div className="field-row">
+            <label>Brush Color</label>
+            <input type="color" value={paintColor} onChange={(e) => setPaintColor(e.target.value)} />
+          </div>
+          <div className="field-row">
+            <label>Brush Size ({paintSize}px)</label>
+            <input
+              type="range"
+              min={2}
+              max={72}
+              value={paintSize}
+              onChange={(e) => setPaintSize(Number(e.target.value))}
+            />
+          </div>
+          <div className="field-row">
+            <label>Opacity ({Math.round(paintOpacity * 100)}%)</label>
+            <input
+              type="range"
+              min={0.1}
+              max={1}
+              step={0.05}
+              value={paintOpacity}
+              onChange={(e) => setPaintOpacity(Number(e.target.value))}
+            />
+          </div>
+          <div className="field-row">
+            <label>Lock to Selected Face</label>
+            <input
+              type="checkbox"
+              checked={paintOnlySelectedFace}
+              onChange={(e) => setPaintOnlySelectedFace(e.target.checked)}
+            />
+          </div>
+          <div className="tool-grid">
+            <button className="btn sm primary" onClick={handleFillSelectedFace}>
+              <Paintbrush size={12} /> Fill {paintOnlySelectedFace ? 'Face' : 'All'}
+            </button>
+            <button
+              className="btn sm"
+              onClick={() => {
+                setSelectedFaceIndices([]);
+                setStatusMessage('Face lock cleared — click any face to pick & paint');
+              }}
+            >
+              Pick New Face
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Transform Controls */}
+      <div>
+        <div className="section-title">Position (X / Y / Z)</div>
+        <div className="vec3-grid">
+          {(['x', 'y', 'z'] as const).map((axis) => (
+            <input
+              key={axis}
+              type="number"
+              step={0.1}
+              value={selectedObj.position[axis]}
+              onChange={(e) =>
+                updateObject(selectedObj.id, {
+                  position: { ...selectedObj.position, [axis]: Number(e.target.value) || 0 },
+                })
+              }
+            />
+          ))}
+        </div>
+      </div>
+
+      <div>
+        <div className="section-title">Rotation Deg (X / Y / Z)</div>
+        <div className="vec3-grid">
+          {(['x', 'y', 'z'] as const).map((axis) => (
+            <input
+              key={axis}
+              type="number"
+              step={5}
+              value={selectedObj.rotation[axis]}
+              onChange={(e) =>
+                updateObject(selectedObj.id, {
+                  rotation: { ...selectedObj.rotation, [axis]: Number(e.target.value) || 0 },
+                })
+              }
+            />
+          ))}
+        </div>
+      </div>
+
+      <div>
+        <div className="section-title">Scale (X / Y / Z)</div>
+        <div className="vec3-grid">
+          {(['x', 'y', 'z'] as const).map((axis) => (
+            <input
+              key={axis}
+              type="number"
+              step={0.1}
+              value={selectedObj.scale[axis]}
+              onChange={(e) =>
+                updateObject(selectedObj.id, {
+                  scale: {
+                    ...selectedObj.scale,
+                    [axis]: Math.max(0.05, Number(e.target.value) || 0.05),
+                  },
+                })
+              }
+            />
+          ))}
+        </div>
+      </div>
+
+      <div className="divider" />
+
+      {/* PBR Material & Shaders */}
+      <div>
+        <div className="section-title">PBR Material & Shaders</div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="field-row">
+            <label>Base Color</label>
+            <input
+              type="color"
+              value={selectedObj.material.color}
+              onChange={(e) => updateObjectMaterial(selectedObj.id, { color: e.target.value })}
+            />
+          </div>
+          <div className="field-row">
+            <label>Roughness ({selectedObj.material.roughness.toFixed(2)})</label>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.01}
+              value={selectedObj.material.roughness}
+              onChange={(e) =>
+                updateObjectMaterial(selectedObj.id, { roughness: Number(e.target.value) })
+              }
+            />
+          </div>
+          <div className="field-row">
+            <label>Metalness ({selectedObj.material.metalness.toFixed(2)})</label>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.01}
+              value={selectedObj.material.metalness}
+              onChange={(e) =>
+                updateObjectMaterial(selectedObj.id, { metalness: Number(e.target.value) })
+              }
+            />
+          </div>
+          <div className="field-row">
+            <label>Texture Map</label>
+            <select
+              style={{ width: 140 }}
+              value={selectedObj.material.textureId ?? ''}
+              onChange={(e) =>
+                updateObjectMaterial(selectedObj.id, {
+                  textureId: e.target.value || null,
+                  shaderId: e.target.value ? null : selectedObj.material.shaderId,
+                })
+              }
+            >
+              <option value="">None (Solid PBR)</option>
+              {textures.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="field-row">
+            <label>Custom Shader</label>
+            <select
+              style={{ width: 140 }}
+              value={selectedObj.material.shaderId ?? ''}
+              onChange={(e) =>
+                updateObjectMaterial(selectedObj.id, { shaderId: e.target.value || null })
+              }
+            >
+              <option value="">Standard PBR</option>
+              {shaders.map((sh) => (
+                <option key={sh.id} value={sh.id}>
+                  {sh.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="field-row">
+            <label>Wireframe</label>
+            <input
+              type="checkbox"
+              checked={selectedObj.material.wireframe}
+              onChange={(e) => updateObjectMaterial(selectedObj.id, { wireframe: e.target.checked })}
+            />
+          </div>
+          <div className="field-row">
+            <label>Flat Shading</label>
+            <input
+              type="checkbox"
+              checked={selectedObj.material.flatShading}
+              onChange={(e) =>
+                updateObjectMaterial(selectedObj.id, { flatShading: e.target.checked })
+              }
+            />
+          </div>
+        </div>
+      </div>
+
+      <div className="divider" />
+
+      {/* Physics */}
+      <div>
+        <div className="section-title">LuminaEngine Physics</div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="field-row">
+            <label>Collider</label>
+            <select
+              style={{ width: 140 }}
+              value={selectedObj.collider.type}
+              onChange={(e) =>
+                updateObjectCollider(selectedObj.id, {
+                  type: e.target.value as 'none' | 'box' | 'sphere',
+                })
+              }
+            >
+              <option value="none">None</option>
+              <option value="box">BoxCollider</option>
+              <option value="sphere">SphereCollider</option>
+            </select>
+          </div>
+          <div className="field-row">
+            <label>RigidBody</label>
+            <select
+              style={{ width: 140 }}
+              value={selectedObj.collider.bodyType}
+              onChange={(e) =>
+                updateObjectCollider(selectedObj.id, {
+                  bodyType: e.target.value as 'static' | 'dynamic',
+                })
+              }
+            >
+              <option value="dynamic">Dynamic</option>
+              <option value="static">Static</option>
+            </select>
+          </div>
+        </div>
+      </div>
+    </>
+  );
+
+  return (
+    <ResizableLayout
+      leftTitle="Scene & Lights"
+      leftContent={leftContent}
+      centerContent={centerContent}
+      rightTitle="Inspector"
+      rightHeaderExtra={
+        selectedObj ? <span className="badge-pill">{selectedObj.primitive}</span> : null
+      }
+      rightContent={rightContent}
+    />
   );
 };
-
