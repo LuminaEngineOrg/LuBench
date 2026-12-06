@@ -1,10 +1,12 @@
 import React, { useEffect } from 'react';
 import {
   Box,
+  Home,
   Image as ImageIcon,
   Moon,
   Package,
   Redo2,
+  Save,
   Settings,
   Sparkles,
   Sun,
@@ -12,6 +14,7 @@ import {
 } from 'lucide-react';
 import {
   useStudioStore,
+  type CustomMeshCreateInput,
   type LightingPresetId,
   type PrimitiveType,
   type StudioTab,
@@ -21,7 +24,9 @@ import { TextureWorkspace } from './modules/textures/TextureWorkspace';
 import { ShaderWorkspace } from './modules/shaders/ShaderWorkspace';
 import { AssetHubWorkspace } from './modules/assets/AssetHubWorkspace';
 import { SettingsModal } from './components/SettingsModal';
-import { listenMcpCommands, syncMcpSceneState } from './utils/tauriBridge';
+import { MainMenu } from './components/MainMenu';
+import { getMcpStatus, listenMcpCommands, syncMcpSceneState } from './utils/tauriBridge';
+import { saveTextFile } from './utils/exporters';
 
 const TABS: { id: StudioTab; label: string; icon: React.ReactNode }[] = [
   { id: 'modeler', label: '3D Modeler', icon: <Box size={14} /> },
@@ -32,6 +37,8 @@ const TABS: { id: StudioTab; label: string; icon: React.ReactNode }[] = [
 
 export const App: React.FC = () => {
   const {
+    showMainMenu,
+    setShowMainMenu,
     activeTab,
     theme,
     setActiveTab,
@@ -47,12 +54,27 @@ export const App: React.FC = () => {
     undo,
     redo,
     mcpRunning,
+    setMcpRunning,
+    setMcpPort,
     setSettingsOpen,
+    saveCurrentProject,
+    saveDirectory,
+    directSaveToFolder,
   } = useStudioStore();
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
+
+  // Query initial MCP auto-start status from Tauri Rust backend
+  useEffect(() => {
+    getMcpStatus()
+      .then((info) => {
+        setMcpRunning(info.running);
+        if (info.port) setMcpPort(info.port);
+      })
+      .catch(() => {});
+  }, [setMcpRunning, setMcpPort]);
 
   // Sync compact scene snapshot to Rust MCP server whenever scene changes
   useEffect(() => {
@@ -79,12 +101,63 @@ export const App: React.FC = () => {
     let unlisten: (() => void) | null = null;
     listenMcpCommands(({ tool, arguments: args }) => {
       const st = useStudioStore.getState();
-      if (tool === 'add_primitive' && typeof args.primitive === 'string') {
+
+      if (tool === 'clear_scene') {
+        st.clearScene(typeof args.projectName === 'string' ? args.projectName : undefined);
+      } else if (tool === 'create_mesh_object' && Array.isArray(args.positions)) {
+        st.addCustomMeshObject(args as unknown as CustomMeshCreateInput);
+      } else if (tool === 'add_primitive' && typeof args.primitive === 'string') {
         st.addObject(args.primitive as PrimitiveType);
+        const createdId = useStudioStore.getState().selectedObjectId;
+        if (createdId) {
+          if (typeof args.name === 'string') {
+            useStudioStore.getState().updateObject(createdId, { name: args.name });
+          }
+          if (typeof args.segments === 'number') {
+            useStudioStore.getState().setObjectSegments(createdId, args.segments);
+          }
+          if (args.position && typeof args.position === 'object') {
+            const p = args.position as { x?: number; y?: number; z?: number };
+            useStudioStore.getState().updateObject(createdId, {
+              position: { x: p.x ?? 0, y: p.y ?? 0, z: p.z ?? 0 },
+            });
+          }
+          if (args.rotation && typeof args.rotation === 'object') {
+            const r = args.rotation as { x?: number; y?: number; z?: number };
+            useStudioStore.getState().updateObject(createdId, {
+              rotation: { x: r.x ?? 0, y: r.y ?? 0, z: r.z ?? 0 },
+            });
+          }
+          if (args.scale && typeof args.scale === 'object') {
+            const sc = args.scale as { x?: number; y?: number; z?: number };
+            useStudioStore.getState().updateObject(createdId, {
+              scale: { x: sc.x ?? 1, y: sc.y ?? 1, z: sc.z ?? 1 },
+            });
+          }
+          if (args.material && typeof args.material === 'object') {
+            useStudioStore
+              .getState()
+              .updateObjectMaterial(createdId, args.material as Record<string, unknown>);
+          }
+        }
       } else if (tool === 'set_lighting' && typeof args.preset === 'string') {
         st.setLightingPreset(args.preset as LightingPresetId);
       } else if (tool === 'join_selected_objects') {
         st.joinObjects(st.selectedObjectIds, false);
+      } else if (tool === 'save_project') {
+        const entry = st.saveCurrentProject(
+          typeof args.name === 'string' ? args.name : undefined
+        );
+        if (st.saveDirectory && st.directSaveToFolder) {
+          saveTextFile(
+            `${entry.name}.lubench.json`,
+            entry.dataJson,
+            st.saveDirectory,
+            st.directSaveToFolder
+          ).catch(() => {});
+        }
+      } else if (tool === 'open_workspace') {
+        st.setShowMainMenu(Boolean(args.showMenu));
       }
     })
       .then((fn) => {
@@ -99,31 +172,66 @@ export const App: React.FC = () => {
   // Global Studio Undo/Redo across non-Modeler tabs
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (useStudioStore.getState().activeTab === 'modeler') return;
+      const st = useStudioStore.getState();
+      if (st.showMainMenu || st.activeTab === 'modeler') return;
       const target = ev.target as HTMLElement | null;
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
       if ((ev.ctrlKey || ev.metaKey) && ev.code === 'KeyZ') {
         ev.preventDefault();
-        if (ev.shiftKey) useStudioStore.getState().redo();
-        else useStudioStore.getState().undo();
+        if (ev.shiftKey) st.redo();
+        else st.undo();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const handleQuickSave = async () => {
+    const entry = saveCurrentProject();
+    if (saveDirectory && directSaveToFolder) {
+      try {
+        await saveTextFile(
+          `${entry.name}.lubench.json`,
+          entry.dataJson,
+          saveDirectory,
+          directSaveToFolder
+        );
+      } catch {
+        // Already saved to localStorage
+      }
+    }
+  };
+
+  if (showMainMenu) {
+    return (
+      <>
+        <MainMenu />
+        <SettingsModal />
+      </>
+    );
+  }
+
   return (
     <div className="studio-shell">
       <header className="topbar">
         <div className="brand">
+          <button
+            className="btn sm"
+            onClick={() => setShowMainMenu(true)}
+            title="Return to Main Menu"
+          >
+            <Home size={13} /> Menu
+          </button>
           <div className="brand-badge">LB</div>
-          <span>LuBench</span>
           <input
             className="project-input"
             value={projectName}
             onChange={(e) => setProjectName(e.target.value)}
             title="Project / Asset Name"
           />
+          <button className="btn sm" onClick={handleQuickSave} title="Save Project">
+            <Save size={13} /> Save
+          </button>
         </div>
 
         <nav className="tabs">
@@ -170,7 +278,6 @@ export const App: React.FC = () => {
             title={`Switch to ${theme === 'dark' ? 'Light' : 'Dark'} theme`}
           >
             {theme === 'dark' ? <Sun size={13} /> : <Moon size={13} />}
-            {theme === 'dark' ? 'Light' : 'Dark'}
           </button>
           <button
             className="btn sm"
@@ -178,10 +285,9 @@ export const App: React.FC = () => {
             title="Settings, Save Folder, MCP Server & Primitives"
           >
             <Settings size={13} />
-            Settings
             {mcpRunning && <span className="status-dot on" />}
           </button>
-          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>v0.2.1</span>
+          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>v0.2.2</span>
         </div>
       </header>
 

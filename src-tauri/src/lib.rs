@@ -116,8 +116,15 @@ fn sync_mcp_scene_state(state: State<'_, McpState>, snapshot: serde_json::Value)
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let mcp_state = McpState::default();
+    let setup_state = mcp_state.clone();
     tauri::Builder::default()
-        .manage(McpState::default())
+        .manage(mcp_state)
+        .setup(move |app| {
+            // Auto-start local MCP server on default port 47821 so agents can connect immediately
+            let _ = mcp::start_server(setup_state, app.handle().clone(), 47821);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_app_info,
             write_text_asset,

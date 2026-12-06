@@ -81,3 +81,4 @@ export function joinPath(dir: string, filename: string): string {
   const sep = cleanDir.includes('\\') ? '\\' : '/';
   return `${cleanDir}${sep}${filename}`;
 }
+

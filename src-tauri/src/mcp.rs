@@ -62,15 +62,49 @@ fn mcp_tools_list() -> serde_json::Value {
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
-            "name": "add_primitive",
-            "description": "Adds a 3D primitive (box, sphere, cylinder, cone, torus, icosahedron, plane) into the active LuBench scene.",
+            "name": "clear_scene",
+            "description": "Clears all objects from the active LuBench scene and optionally renames the project.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "projectName": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "create_mesh_object",
+            "description": "Creates a custom 3D mesh object from raw non-indexed triangle positions and optional UVs, transforms, and PBR material.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "positions": { "type": "array", "items": { "type": "number" } },
+                    "uvs": { "type": "array", "items": { "type": "number" } },
+                    "position": { "type": "object" },
+                    "rotation": { "type": "object" },
+                    "scale": { "type": "object" },
+                    "material": { "type": "object" },
+                    "collider": { "type": "object" }
+                },
+                "required": ["name", "positions"]
+            }
+        },
+        {
+            "name": "add_primitive",
+            "description": "Adds a 3D primitive (box, sphere, cylinder, cone, torus, icosahedron, plane) with optional transform & material.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
                     "primitive": {
                         "type": "string",
                         "enum": ["box", "sphere", "cylinder", "cone", "torus", "icosahedron", "plane"]
-                    }
+                    },
+                    "segments": { "type": "number" },
+                    "position": { "type": "object" },
+                    "rotation": { "type": "object" },
+                    "scale": { "type": "object" },
+                    "material": { "type": "object" }
                 },
                 "required": ["primitive"]
             }
@@ -93,6 +127,26 @@ fn mcp_tools_list() -> serde_json::Value {
             "name": "join_selected_objects",
             "description": "Joins currently selected 3D objects into a single editable mesh.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "save_project",
+            "description": "Saves the current LuBench project to Saved Projects (and Save Folder if configured).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "open_workspace",
+            "description": "Switches between Main Menu and the active 3D Modeler workspace.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "showMenu": { "type": "boolean" }
+                }
+            }
         }
     ])
 }
@@ -152,7 +206,8 @@ fn handle_client(stream: TcpStream, state: &McpState, app: &AppHandle) {
         return;
     }
 
-    let mut body_buf = vec![0u8; content_length.min(1024 * 1024)];
+    // Allow up to 16 MB JSON payloads for high-detail sculpted 3D meshes
+    let mut body_buf = vec![0u8; content_length.min(16 * 1024 * 1024)];
     if content_length > 0 && reader.read_exact(&mut body_buf).is_err() {
         send_http_json(
             stream,
@@ -208,7 +263,13 @@ fn handle_client(stream: TcpStream, state: &McpState, app: &AppHandle) {
                         }
                     })
                 }
-                "add_primitive" | "set_lighting" | "join_selected_objects" => {
+                "clear_scene"
+                | "create_mesh_object"
+                | "add_primitive"
+                | "set_lighting"
+                | "join_selected_objects"
+                | "save_project"
+                | "open_workspace" => {
                     let _ = app.emit(
                         "mcp-command",
                         serde_json::json!({ "tool": tool_name, "arguments": args }),
@@ -266,7 +327,7 @@ pub fn start_server(state: McpState, app: AppHandle, port: u16) -> Result<McpSta
                     handle_client(stream, &thread_state, &app);
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(std::time::Duration::from_millis(40));
+                    thread::sleep(std::time::Duration::from_millis(25));
                 }
                 Err(_) => break,
             }

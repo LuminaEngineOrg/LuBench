@@ -116,7 +116,29 @@ export interface HistoryEntry {
   shaders: ShaderAsset[];
 }
 
+export interface SavedProjectEntry {
+  id: string;
+  name: string;
+  updatedAt: string;
+  objectCount: number;
+  triangleCount: number;
+  dataJson: string;
+}
+
+export interface CustomMeshCreateInput {
+  name: string;
+  positions: number[];
+  uvs?: number[];
+  position?: Partial<Vec3Tuple>;
+  rotation?: Partial<Vec3Tuple>;
+  scale?: Partial<Vec3Tuple>;
+  material?: Partial<ObjectMaterial>;
+  collider?: Partial<ObjectCollider>;
+}
+
 interface StudioState {
+  showMainMenu: boolean;
+  savedProjects: SavedProjectEntry[];
   activeTab: StudioTab;
   theme: StudioTheme;
   projectName: string;
@@ -185,6 +207,14 @@ interface StudioState {
   activeShaderId: string;
 
   // Actions
+  setShowMainMenu: (show: boolean) => void;
+  createNewBlankProject: (name?: string) => void;
+  saveCurrentProject: (customName?: string) => SavedProjectEntry;
+  openSavedProject: (id: string) => void;
+  deleteSavedProject: (id: string) => void;
+  clearScene: (projectName?: string) => void;
+  addCustomMeshObject: (input: CustomMeshCreateInput) => void;
+
   setActiveTab: (tab: StudioTab) => void;
   setTheme: (theme: StudioTheme) => void;
   toggleTheme: () => void;
@@ -319,6 +349,32 @@ function persistPrimitives(list: CustomPrimitiveAsset[]) {
     window.localStorage.setItem('lubench_custom_primitives', JSON.stringify(list));
   } catch {
     // Ignore quota overflow for very large custom meshes
+  }
+}
+
+function readSavedProjects(): SavedProjectEntry[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem('lubench_saved_projects');
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistSavedProjects(list: SavedProjectEntry[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem('lubench_saved_projects', JSON.stringify(list));
+  } catch {
+    // If localStorage hits quota with huge meshes, keep the most recent projects
+    try {
+      window.localStorage.setItem('lubench_saved_projects', JSON.stringify(list.slice(0, 6)));
+    } catch {
+      // Ignore
+    }
   }
 }
 
@@ -499,6 +555,8 @@ const initialObjects: SceneObject[] = [
 ];
 
 export const useStudioStore = create<StudioState>((set, get) => ({
+  showMainMenu: true,
+  savedProjects: readSavedProjects(),
   activeTab: 'modeler',
   theme: initialTheme,
   projectName: 'LuminaAsset_01',
@@ -557,6 +615,173 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   activeTextureId: initialTexture.id,
   shaders: initialShaders,
   activeShaderId: initialShaders[0].id,
+
+  setShowMainMenu: (showMainMenu) => set({ showMainMenu }),
+
+  createNewBlankProject: (name) => {
+    const blankCube: SceneObject = {
+      id: nextId('obj'),
+      name: 'Cube',
+      primitive: 'box',
+      segments: 1,
+      customMesh: createEditableMeshFromPrimitive('box', 1),
+      modifiers: [],
+      visible: true,
+      position: { x: 0, y: 0.5, z: 0 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      material: {
+        color: '#b8bec8',
+        roughness: 0.72,
+        metalness: 0.0,
+        emissive: '#000000',
+        emissiveIntensity: 0,
+        opacity: 1,
+        wireframe: false,
+        flatShading: false,
+        textureId: null,
+        shaderId: null,
+      },
+      collider: { type: 'box', bodyType: 'dynamic' },
+    };
+    const nextName = name?.trim() || `NewObject_${get().savedProjects.length + 1}`;
+    set({
+      showMainMenu: false,
+      activeTab: 'modeler',
+      projectName: nextName,
+      objects: [blankCube],
+      selectedObjectId: blankCube.id,
+      selectedObjectIds: [blankCube.id],
+      isolatedObjectId: null,
+      editorMode: 'object',
+      undoStack: [],
+      redoStack: [],
+      selectedVertexKeys: [],
+      selectedEdgeKeys: [],
+      selectedFaceIndices: [],
+      statusMessage: `Created blank scene "${nextName}" with default unstyled Cube`,
+    });
+  },
+
+  saveCurrentProject: (customName) => {
+    const st = get();
+    const finalName = customName?.trim() || st.projectName || 'Untitled';
+    if (finalName !== st.projectName) {
+      set({ projectName: finalName });
+    }
+    const dataJson = get().serializeProject();
+    const triangleCount = st.objects.reduce(
+      (sum, o) => sum + (o.customMesh ? Math.floor(o.customMesh.positions.length / 9) : 0),
+      0
+    );
+    const existing = st.savedProjects.find((p) => p.name === finalName);
+    const entry: SavedProjectEntry = {
+      id: existing?.id ?? nextId('proj'),
+      name: finalName,
+      updatedAt: new Date().toISOString(),
+      objectCount: st.objects.length,
+      triangleCount,
+      dataJson,
+    };
+    const nextList = [entry, ...st.savedProjects.filter((p) => p.id !== entry.id)];
+    persistSavedProjects(nextList);
+    set({
+      savedProjects: nextList,
+      statusMessage: `Saved project "${finalName}" (${entry.objectCount} objects, ${triangleCount} tris)`,
+    });
+    return entry;
+  },
+
+  openSavedProject: (id) => {
+    const entry = get().savedProjects.find((p) => p.id === id);
+    if (!entry) return;
+    get().loadProjectJson(entry.dataJson);
+    set({ showMainMenu: false, activeTab: 'modeler' });
+  },
+
+  deleteSavedProject: (id) => {
+    const nextList = get().savedProjects.filter((p) => p.id !== id);
+    persistSavedProjects(nextList);
+    set({ savedProjects: nextList, statusMessage: 'Deleted saved project' });
+  },
+
+  clearScene: (projectName) =>
+    set((s) => ({
+      showMainMenu: false,
+      activeTab: 'modeler',
+      projectName: projectName?.trim() || s.projectName,
+      objects: [],
+      selectedObjectId: null,
+      selectedObjectIds: [],
+      isolatedObjectId: null,
+      selectedVertexKeys: [],
+      selectedEdgeKeys: [],
+      selectedFaceIndices: [],
+      statusMessage: `Cleared scene${projectName ? ` for "${projectName}"` : ''}`,
+    })),
+
+  addCustomMeshObject: (input) => {
+    const vertCount = Math.floor(input.positions.length / 3);
+    if (vertCount < 3) return;
+    let uvs = input.uvs;
+    if (!uvs || uvs.length < vertCount * 2) {
+      uvs = new Array(vertCount * 2).fill(0);
+      for (let i = 0; i < vertCount; i += 3) {
+        uvs[i * 2] = 0; uvs[i * 2 + 1] = 0;
+        uvs[(i + 1) * 2] = 1; uvs[(i + 1) * 2 + 1] = 0;
+        uvs[(i + 2) * 2] = 0.5; uvs[(i + 2) * 2 + 1] = 1;
+      }
+    }
+    const id = nextId('obj');
+    const obj: SceneObject = {
+      id,
+      name: input.name || 'CustomMesh',
+      primitive: 'box',
+      segments: 1,
+      customMesh: { positions: input.positions, uvs },
+      modifiers: [],
+      visible: true,
+      position: {
+        x: input.position?.x ?? 0,
+        y: input.position?.y ?? 0,
+        z: input.position?.z ?? 0,
+      },
+      rotation: {
+        x: input.rotation?.x ?? 0,
+        y: input.rotation?.y ?? 0,
+        z: input.rotation?.z ?? 0,
+      },
+      scale: {
+        x: input.scale?.x ?? 1,
+        y: input.scale?.y ?? 1,
+        z: input.scale?.z ?? 1,
+      },
+      material: {
+        color: input.material?.color ?? '#b8bec8',
+        roughness: input.material?.roughness ?? 0.45,
+        metalness: input.material?.metalness ?? 0.2,
+        emissive: input.material?.emissive ?? '#000000',
+        emissiveIntensity: input.material?.emissiveIntensity ?? 0,
+        opacity: input.material?.opacity ?? 1,
+        wireframe: input.material?.wireframe ?? false,
+        flatShading: input.material?.flatShading ?? false,
+        textureId: input.material?.textureId ?? null,
+        shaderId: input.material?.shaderId ?? null,
+      },
+      collider: {
+        type: input.collider?.type ?? 'box',
+        bodyType: input.collider?.bodyType ?? 'dynamic',
+      },
+    };
+
+    set((s) => ({
+      showMainMenu: false,
+      objects: [...s.objects, obj],
+      selectedObjectId: id,
+      selectedObjectIds: [id],
+      statusMessage: `MCP created "${obj.name}" (${Math.floor(vertCount / 3)} tris)`,
+    }));
+  },
 
   setActiveTab: (activeTab) => set({ activeTab }),
   setTheme: (theme) => {

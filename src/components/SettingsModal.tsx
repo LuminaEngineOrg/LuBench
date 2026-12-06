@@ -430,8 +430,10 @@ export const SettingsModal: React.FC = () => {
                     style={{ minHeight: 120 }}
                   />
                   <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                    Exposed MCP tools: <code>get_scene_info</code>, <code>add_primitive</code>,{' '}
-                    <code>set_lighting</code>, <code>join_selected_objects</code>.
+                    Exposed MCP tools: <code>get_scene_info</code>, <code>clear_scene</code>,{' '}
+                    <code>create_mesh_object</code>, <code>add_primitive</code>,{' '}
+                    <code>set_lighting</code>, <code>join_selected_objects</code>,{' '}
+                    <code>save_project</code>, <code>open_workspace</code>.
                   </div>
                 </div>
               </>
@@ -539,3 +541,4 @@ export const SettingsModal: React.FC = () => {
     </div>
   );
 };
+
