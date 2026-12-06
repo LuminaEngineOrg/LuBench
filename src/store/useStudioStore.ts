@@ -399,8 +399,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
   setProjectName: (projectName) => set({ projectName }),
 
-  setLeftPanelWidth: (w) => set({ leftPanelWidth: Math.min(480, Math.max(190, w)) }),
-  setRightPanelWidth: (w) => set({ rightPanelWidth: Math.min(480, Math.max(210, w)) }),
+  setLeftPanelWidth: (w) => set({ leftPanelWidth: Math.max(0, Math.round(w)) }),
+  setRightPanelWidth: (w) => set({ rightPanelWidth: Math.max(0, Math.round(w)) }),
   toggleLeftPanel: () => set((s) => ({ leftPanelCollapsed: !s.leftPanelCollapsed })),
   toggleRightPanel: () => set((s) => ({ rightPanelCollapsed: !s.rightPanelCollapsed })),
 
