@@ -95,6 +95,29 @@ export function buildExportGroup(
       if (tex?.roughnessDataUrl) {
         matParams.roughnessMap = loader.load(tex.roughnessDataUrl);
       }
+      if (tex?.metalnessDataUrl) {
+        matParams.metalnessMap = loader.load(tex.metalnessDataUrl);
+        if (matParams.metalness === 0) matParams.metalness = 1;
+      }
+      if (tex?.aoDataUrl) {
+        matParams.aoMap = loader.load(tex.aoDataUrl);
+        matParams.aoMapIntensity = 0.85;
+      }
+      if (tex?.heightDataUrl) {
+        matParams.bumpMap = loader.load(tex.heightDataUrl);
+        matParams.bumpScale = 0.035;
+      }
+      if (tex?.emissiveDataUrl) {
+        const emap = loader.load(tex.emissiveDataUrl);
+        emap.colorSpace = THREE.SRGBColorSpace;
+        matParams.emissiveMap = emap;
+        if (obj.material.emissive === '#000000') {
+          matParams.emissive = new THREE.Color('#ffffff');
+        }
+        if ((matParams.emissiveIntensity ?? 0) <= 0) {
+          matParams.emissiveIntensity = 1.0;
+        }
+      }
     }
 
     const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial(matParams));

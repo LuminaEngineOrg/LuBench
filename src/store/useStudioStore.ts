@@ -111,6 +111,12 @@ export interface TextureAsset {
   albedoDataUrl: string;
   normalDataUrl: string;
   roughnessDataUrl: string;
+  metalnessDataUrl?: string;
+  aoDataUrl?: string;
+  heightDataUrl?: string;
+  emissiveDataUrl?: string;
+  curvatureDataUrl?: string;
+  worldNormalDataUrl?: string;
 }
 
 export interface ShaderUniformsState {
@@ -316,6 +322,7 @@ interface StudioState {
     }
   ) => void;
   setObjectSegments: (id: string, segments: number) => void;
+  updateObjectUVs: (id: string, uvs: number[], label?: string) => void;
   updateObjectMaterial: (id: string, patch: Partial<ObjectMaterial>) => void;
   updateObjectCollider: (id: string, patch: Partial<ObjectCollider>) => void;
   updateObjectJoint: (id: string, patch: Partial<ObjectJoint>) => void;
@@ -340,6 +347,12 @@ interface StudioState {
 
   selectTexture: (id: string) => void;
   addTexture: () => void;
+  createTextureFromMaps: (
+    name: string,
+    size: number,
+    maps: Partial<TextureAsset>,
+    applyToObjectId?: string | null
+  ) => TextureAsset;
   ensurePaintTextureForObject: (objectId: string) => TextureAsset | null;
   updateTexture: (id: string, patch: Partial<TextureAsset>, recordHistory?: boolean) => void;
   applyTextureToSelected: (textureId: string) => void;
@@ -1666,6 +1679,73 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       textures: [...s.textures, tex],
       activeTextureId: id,
       statusMessage: `Created ${tex.name}`,
+    }));
+  },
+
+  createTextureFromMaps: (name, size, maps, applyToObjectId = null) => {
+    get().pushUndoSnapshot(`Create PBR texture "${name}"`);
+    const id = nextId('tex');
+    const tex: TextureAsset = {
+      id,
+      name,
+      pattern: 'noise',
+      size,
+      colorA: '#ffffff',
+      colorB: '#808080',
+      scale: 4,
+      seed: 1,
+      normalStrength: 2.5,
+      albedoDataUrl: maps.albedoDataUrl ?? '',
+      normalDataUrl: maps.normalDataUrl ?? '',
+      roughnessDataUrl: maps.roughnessDataUrl ?? '',
+      metalnessDataUrl: maps.metalnessDataUrl,
+      aoDataUrl: maps.aoDataUrl,
+      heightDataUrl: maps.heightDataUrl,
+      emissiveDataUrl: maps.emissiveDataUrl,
+      curvatureDataUrl: maps.curvatureDataUrl,
+      worldNormalDataUrl: maps.worldNormalDataUrl,
+    };
+    set((s) => ({
+      textures: [...s.textures, tex],
+      activeTextureId: id,
+      objects: applyToObjectId
+        ? s.objects.map((o) =>
+            o.id === applyToObjectId
+              ? {
+                  ...o,
+                  material: {
+                    ...o.material,
+                    textureId: id,
+                    shaderId: null,
+                    color: '#ffffff',
+                    ...(maps.emissiveDataUrl
+                      ? { emissive: '#ffffff', emissiveIntensity: Math.max(o.material.emissiveIntensity, 0.9) }
+                      : {}),
+                  },
+                }
+              : o
+          )
+        : s.objects,
+      statusMessage: applyToObjectId
+        ? `Baked "${name}" (${size}×${size}) & applied to object`
+        : `Created PBR texture "${name}" (${size}×${size})`,
+    }));
+    return tex;
+  },
+
+  updateObjectUVs: (id, uvs, label = 'Update UVs') => {
+    const obj = get().objects.find((o) => o.id === id);
+    if (!obj) return;
+    get().pushUndoSnapshot(label);
+    const baseMesh = obj.customMesh
+      ? { positions: [...obj.customMesh.positions], uvs: [...uvs] }
+      : {
+          positions: createEditableMeshFromPrimitive(obj.primitive, obj.segments).positions,
+          uvs: [...uvs],
+        };
+    set((s) => ({
+      objects: s.objects.map((o) => (o.id === id ? { ...o, customMesh: baseMesh } : o)),
+      statusMessage: `${label} on "${obj.name}"`,
     }));
   },
 

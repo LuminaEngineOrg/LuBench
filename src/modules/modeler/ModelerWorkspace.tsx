@@ -227,6 +227,27 @@ function createMaterialForObject(
       params.map = getCachedTex(`${tex.id}_a`, tex.albedoDataUrl, true);
       params.normalMap = getCachedTex(`${tex.id}_n`, tex.normalDataUrl, false);
       params.roughnessMap = getCachedTex(`${tex.id}_r`, tex.roughnessDataUrl, false);
+      if (tex.metalnessDataUrl) {
+        params.metalnessMap = getCachedTex(`${tex.id}_m`, tex.metalnessDataUrl, false);
+        if (params.metalness === 0) params.metalness = 1;
+      }
+      if (tex.aoDataUrl) {
+        params.aoMap = getCachedTex(`${tex.id}_ao`, tex.aoDataUrl, false);
+        params.aoMapIntensity = 0.85;
+      }
+      if (tex.heightDataUrl) {
+        params.bumpMap = getCachedTex(`${tex.id}_h`, tex.heightDataUrl, false);
+        params.bumpScale = 0.035;
+      }
+      if (tex.emissiveDataUrl) {
+        params.emissiveMap = getCachedTex(`${tex.id}_e`, tex.emissiveDataUrl, true);
+        if (obj.material.emissive === '#000000') {
+          params.emissive = new THREE.Color('#ffffff');
+        }
+        if ((params.emissiveIntensity ?? 0) <= 0) {
+          params.emissiveIntensity = 1.0;
+        }
+      }
     }
   }
 

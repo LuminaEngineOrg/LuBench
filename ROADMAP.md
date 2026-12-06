@@ -33,20 +33,20 @@
 
 ---
 
-## Этап 2 — UV-развёртка и 3D-рисование текстур (v0.3.0)
+## Этап 2 — UV-развёртка и 3D-рисование текстур (v0.3.0 — выполнено)
 
 Полный цикл текстурирования прямо внутри LuBench.
 
-- [ ] **UV Editor**
+- [x] **UV Editor**
   - Автоматическая развёртка (Box / Smart UV / Planar / Cylindrical projection).
-  - 2D UV-вьюпорт с перемещением, вращением, масштабированием и упаковкой островов (UV Packing).
-- [ ] **Нодовый генератор PBR-текстур (Procedural Texture Graph)**
-  - Граф нод в духе Substance Designer: Noise (Perlin / Voronoi / Cellular / Worley), Blend, Levels, Blur, Warp, Slope Blur, Height-to-Normal, Curvature, Ambient Occlusion.
-  - Выходные каналы: `Albedo`, `Normal`, `Roughness`, `Metalness`, `AO`, `Height`, `Emissive` (до 4K, бесшовный тайлинг).
-- [ ] **3D Texture Painting**
-  - Рисование кистью напрямую по поверхности 3D-модели (raycast → UV-координаты) со слоями, масками, режимами наложения и симметрией.
-- [ ] **Запекание карт (Texture Baking)**
-  - Запекание Ambient Occlusion, Curvature, World-Space Normal и High-Poly → Low-Poly Normal Map.
+  - 2D UV-вьюпорт с перемещением, вращением, масштабированием, отражением, UV-чекером и упаковкой островов (UV Packing).
+- [x] **Нодовый генератор PBR-текстур (Procedural Texture Graph)**
+  - Граф нод в духе Substance Designer: Noise (Perlin / Voronoi / Cellular / Worley), Bricks, Gradient, Blend, Levels, Blur, Warp, Slope Blur, Color Ramp, Height-to-Normal, Curvature, Ambient Occlusion.
+  - Выходные каналы: `Albedo`, `Normal`, `Roughness`, `Metalness`, `AO`, `Height`, `Emissive` (до 4K, бесшовный тайлинг + 2×2 проверка).
+- [x] **3D Texture Painting**
+  - Рисование кистью напрямую по поверхности 3D-модели (raycast → UV-координаты) со слоями, масками, режимами наложения, мультиканальной кистью (Albedo/Roughness/Metalness/Emissive) и 3D-симметрией (X/Y/Z).
+- [x] **Запекание карт (Texture Baking)**
+  - Запекание Ambient Occlusion (BVH-трассировка), Curvature, World-Space Normal и High-Poly → Low-Poly Normal Map с расширением краёв (edge padding/dilation).
 
 ---
 
