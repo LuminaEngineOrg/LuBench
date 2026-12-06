@@ -79,7 +79,7 @@ export const App: React.FC = () => {
       <footer className="statusbar">
         <span>{statusMessage}</span>
         <span>
-          Objects: {objects.length} • Modes: [1] Object [2] Edit [3] Paint • [G/R/S] • [Ctrl+Z] Undo
+          Objects: {objects.length} • Fly: [RMB + WASD/Q/E/Shift] • Focus: [F] • Modes: [1/2/3] • [G/R/S]
         </span>
       </footer>
     </div>

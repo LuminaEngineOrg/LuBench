@@ -491,11 +491,36 @@ export const ModelerWorkspace: React.FC = () => {
     const orbit = new OrbitControls(camera, renderer.domElement);
     orbit.enableDamping = true;
     orbit.dampingFactor = 0.08;
+    orbit.mouseButtons = {
+      LEFT: THREE.MOUSE.ROTATE,
+      MIDDLE: THREE.MOUSE.PAN,
+      RIGHT: null as unknown as THREE.MOUSE,
+    };
     orbitRef.current = orbit;
+
+    // Unity-style Flythrough Camera state (Hold RMB + WASD / Q / E / Shift + Scroll speed)
+    const fly = {
+      active: false,
+      lastX: 0,
+      lastY: 0,
+      yaw: 0,
+      pitch: 0,
+      speed: 6.0,
+      orbitDist: 8.0,
+      keys: new Set<string>(),
+    };
+    const flyEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+    const flyForward = new THREE.Vector3();
+    const flyRight = new THREE.Vector3();
+    const flyMove = new THREE.Vector3();
+    const worldUp = new THREE.Vector3(0, 1, 0);
+
+    const onContextMenu = (ev: MouseEvent) => ev.preventDefault();
+    renderer.domElement.addEventListener('contextmenu', onContextMenu);
 
     const tControls = new TransformControls(camera, renderer.domElement);
     tControls.addEventListener('dragging-changed', (e) => {
-      orbit.enabled = !e.value;
+      if (!fly.active) orbit.enabled = !e.value;
     });
     tControls.addEventListener('mouseDown', () => {
       useStudioStore.getState().pushUndoSnapshot();
@@ -623,8 +648,38 @@ export const ModelerWorkspace: React.FC = () => {
       img.src = tex.albedoDataUrl;
     };
 
+    const stopFlyMode = () => {
+      if (!fly.active) return;
+      fly.active = false;
+      flyForward.set(0, 0, -1).applyQuaternion(camera.quaternion);
+      orbit.target.copy(camera.position).addScaledVector(flyForward, fly.orbitDist);
+      orbit.enabled = true;
+      orbit.update();
+      renderer.domElement.style.cursor = '';
+    };
+
     const onPointerDown = (ev: PointerEvent) => {
-      if (ev.button !== 0 || tControls.dragging) return;
+      // Unity Flythrough: Hold Right Mouse Button
+      if (ev.button === 2) {
+        ev.preventDefault();
+        fly.active = true;
+        fly.lastX = ev.clientX;
+        fly.lastY = ev.clientY;
+        flyEuler.setFromQuaternion(camera.quaternion, 'YXZ');
+        fly.yaw = flyEuler.y;
+        fly.pitch = flyEuler.x;
+        fly.orbitDist = Math.max(1.5, camera.position.distanceTo(orbit.target));
+        orbit.enabled = false;
+        renderer.domElement.style.cursor = 'grabbing';
+        useStudioStore
+          .getState()
+          .setStatusMessage(
+            `Fly Mode (${fly.speed.toFixed(1)} u/s): WASD move • Q/E down/up • Shift boost • Scroll speed`
+          );
+        return;
+      }
+
+      if (ev.button !== 0 || tControls.dragging || fly.active) return;
       const st = useStudioStore.getState();
 
       if (st.editorMode === 'object') {
@@ -668,6 +723,23 @@ export const ModelerWorkspace: React.FC = () => {
     };
 
     const onPointerMove = (ev: PointerEvent) => {
+      if (fly.active) {
+        const dx = ev.clientX - fly.lastX;
+        const dy = ev.clientY - fly.lastY;
+        fly.lastX = ev.clientX;
+        fly.lastY = ev.clientY;
+
+        const sensitivity = 0.0032;
+        fly.yaw -= dx * sensitivity;
+        fly.pitch = Math.max(
+          -Math.PI / 2 + 0.02,
+          Math.min(Math.PI / 2 - 0.02, fly.pitch - dy * sensitivity)
+        );
+        flyEuler.set(fly.pitch, fly.yaw, 0, 'YXZ');
+        camera.quaternion.setFromEuler(flyEuler);
+        return;
+      }
+
       const session = paintSessionRef.current;
       if (!session || !session.active) return;
       const st = useStudioStore.getState();
@@ -678,11 +750,15 @@ export const ModelerWorkspace: React.FC = () => {
       drawBrushDab(hit.uv);
     };
 
-    const onPointerUp = () => {
+    const onPointerUp = (ev: PointerEvent) => {
+      if (ev.button === 2 && fly.active) {
+        stopFlyMode();
+      }
+
       const session = paintSessionRef.current;
       if (!session || !session.active) return;
       session.active = false;
-      orbit.enabled = true;
+      if (!fly.active) orbit.enabled = true;
 
       const st = useStudioStore.getState();
       const tex = st.textures.find((t) => t.id === session.textureId);
@@ -693,28 +769,77 @@ export const ModelerWorkspace: React.FC = () => {
       paintSessionRef.current = null;
     };
 
+    const onWheel = (ev: WheelEvent) => {
+      if (!fly.active) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      fly.speed = Math.max(0.5, Math.min(40, fly.speed * (ev.deltaY < 0 ? 1.15 : 0.87)));
+      useStudioStore
+        .getState()
+        .setStatusMessage(`Fly Speed: ${fly.speed.toFixed(1)} u/s (Scroll while holding RMB)`);
+    };
+
+    const onWindowBlur = () => {
+      fly.keys.clear();
+      stopFlyMode();
+    };
+
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('wheel', onWheel, { passive: false });
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('blur', onWindowBlur);
 
     const onKeyDown = (ev: KeyboardEvent) => {
       const target = ev.target as HTMLElement | null;
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
 
-      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
+      fly.keys.add(ev.code);
+
+      if (fly.active) {
+        if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'Space'].includes(ev.code)) {
+          ev.preventDefault();
+        }
+        return;
+      }
+
+      if ((ev.ctrlKey || ev.metaKey) && ev.code === 'KeyZ') {
         ev.preventDefault();
         if (ev.shiftKey) useStudioStore.getState().redo();
         else useStudioStore.getState().undo();
         return;
       }
+      // Unity Focus Selected Object (F)
+      if (ev.code === 'KeyF') {
+        const st = useStudioStore.getState();
+        const sel = st.objects.find((o) => o.id === st.selectedObjectId);
+        if (sel) {
+          const targetPos = new THREE.Vector3(sel.position.x, sel.position.y, sel.position.z);
+          const dir = camera.position.clone().sub(orbit.target);
+          if (dir.lengthSq() < 0.01) dir.set(1, 0.7, 1);
+          const radius = Math.max(sel.scale.x, sel.scale.y, sel.scale.z, 1) * 3.2;
+          dir.normalize().multiplyScalar(radius);
+          orbit.target.copy(targetPos);
+          camera.position.copy(targetPos).add(dir);
+          orbit.update();
+          st.setStatusMessage(`Focused camera on ${sel.name}`);
+        }
+        return;
+      }
       if (ev.key === '1') useStudioStore.getState().setEditorMode('object');
       if (ev.key === '2') useStudioStore.getState().setEditorMode('edit');
       if (ev.key === '3') useStudioStore.getState().setEditorMode('paint');
-      if (ev.key === 'g' || ev.key === 'G') useStudioStore.getState().setTransformMode('translate');
-      if (ev.key === 'r' || ev.key === 'R') useStudioStore.getState().setTransformMode('rotate');
-      if (ev.key === 's' || ev.key === 'S') useStudioStore.getState().setTransformMode('scale');
+      if (ev.code === 'KeyG') useStudioStore.getState().setTransformMode('translate');
+      if (ev.code === 'KeyR') useStudioStore.getState().setTransformMode('rotate');
+      if (ev.code === 'KeyS') useStudioStore.getState().setTransformMode('scale');
     };
+
+    const onKeyUp = (ev: KeyboardEvent) => {
+      fly.keys.delete(ev.code);
+    };
+
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
 
     const resizeObserver = new ResizeObserver(() => {
       const w = container.clientWidth;
@@ -726,16 +851,39 @@ export const ModelerWorkspace: React.FC = () => {
     resizeObserver.observe(container);
 
     const clock = new THREE.Clock();
+    let elapsed = 0;
     let rafId = 0;
     const animate = () => {
       rafId = requestAnimationFrame(animate);
-      const elapsed = clock.getElapsedTime();
+      const dt = Math.min(clock.getDelta(), 0.1);
+      elapsed += dt;
+
+      if (fly.active) {
+        flyForward.set(0, 0, -1).applyQuaternion(camera.quaternion);
+        flyRight.set(1, 0, 0).applyQuaternion(camera.quaternion);
+        flyMove.set(0, 0, 0);
+
+        if (fly.keys.has('KeyW')) flyMove.add(flyForward);
+        if (fly.keys.has('KeyS')) flyMove.sub(flyForward);
+        if (fly.keys.has('KeyD')) flyMove.add(flyRight);
+        if (fly.keys.has('KeyA')) flyMove.sub(flyRight);
+        if (fly.keys.has('KeyE') || fly.keys.has('Space')) flyMove.add(worldUp);
+        if (fly.keys.has('KeyQ') || fly.keys.has('KeyC')) flyMove.sub(worldUp);
+
+        if (flyMove.lengthSq() > 0) {
+          flyMove.normalize();
+          const boost = fly.keys.has('ShiftLeft') || fly.keys.has('ShiftRight') ? 2.6 : 1.0;
+          camera.position.addScaledVector(flyMove, fly.speed * boost * dt);
+        }
+      } else {
+        orbit.update();
+      }
+
       for (const mesh of meshMapRef.current.values()) {
         if (mesh.material instanceof THREE.ShaderMaterial && mesh.material.uniforms.uTime) {
           mesh.material.uniforms.uTime.value = elapsed;
         }
       }
-      orbit.update();
       renderer.render(scene, camera);
     };
     animate();
@@ -744,9 +892,13 @@ export const ModelerWorkspace: React.FC = () => {
       cancelAnimationFrame(rafId);
       resizeObserver.disconnect();
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('blur', onWindowBlur);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('wheel', onWheel);
+      renderer.domElement.removeEventListener('contextmenu', onContextMenu);
       tControls.dispose();
       orbit.dispose();
       highlightMesh.geometry.dispose();
@@ -1338,7 +1490,7 @@ export const ModelerWorkspace: React.FC = () => {
             3D Face Painting
           </div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            Drag LMB on mesh to paint. <b>Shift+Click</b> picks another face. Drag RMB to orbit.
+            Drag LMB on mesh to paint. <b>Shift+Click</b> picks another face. Hold <b>RMB + WASD</b> to fly.
           </div>
           <div className="field-row">
             <label>Brush Color</label>
