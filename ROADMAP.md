@@ -1,0 +1,92 @@
+# Дорожная карта LuBench (Roadmap)
+
+**LuBench** — единая легковесная десктопная студия для создания 3D-ассетов (модели, PBR-текстуры, шейдеры, префабы), спроектированная специально под экосистему **LuminaEngine** (а также совместимая со стандартными форматами `glTF/GLB`, `OBJ`, `PNG`, `GLSL`).
+
+---
+
+## Этап 0 — Фундамент студии и сквозной пайплайн (v0.1.0 — выполнено)
+
+- [x] Каркас приложения на **Tauri v2 + React + TypeScript + Vite + Three.js + Zustand**.
+- [x] **3D Modeler MVP:** PBR-вьюпорт, Orbit/Transform gizmos (`G/R/S`), Outliner, примитивы, Inspector трансформов, PBR-материалы и метаданные коллайдеров.
+- [x] **Texture Studio MVP:** процедурные генераторы (Noise, Bricks, Checker, Wood, Sci-Fi Grid), рисование кистью, автогенерация Normal/Roughness карт, назначение на 3D-меш.
+- [x] **Shader Lab MVP:** редактор GLSL Vertex/Fragment с живым превью, пресетами, uniform-контролами и применением на объекты сцены.
+- [x] **Asset & Export Hub MVP:** экспорт `.glb`, `.obj`, `.lushader.json`, `.luasset.json` и генератор кода для LuminaEngine.
+
+---
+
+## Этап 1 — Полноценное 3D-моделирование (v0.2.0)
+
+Переход от композиции примитивов к редактированию геометрии на уровне вершин, рёбер и граней.
+
+- [ ] **Edit Mode (Vertex / Edge / Face)**
+  - Выделение вершин, рёбер и полигонов (клик, рамка, loop select).
+  - Базовые операции моделирования: **Extrude**, **Inset**, **Bevel**, **Subdivide**, **Loop Cut**, **Merge**, **Delete Face/Vertex**.
+- [ ] **Стек модификаторов (Non-destructive Modifiers)**
+  - `Mirror` (симметрия по X/Y/Z), `Array`, `Subdivision Surface (Catmull-Clark)`, `Boolean (CSG Union / Subtract / Intersect)`, `Decimate` (оптимизация полигонажа для игр).
+- [ ] **Привязки и сетка (Snapping)**
+  - Привязка к сетке (Grid Snap), вершинам (Vertex Snap), шагу угла и локальным/мировым осям.
+- [ ] **История действий (Undo / Redo Stack)**
+  - Command-паттерн с историей изменений для всех модулей студии (`Ctrl+Z` / `Ctrl+Shift+Z`).
+- [ ] **Импорт сторонних моделей**
+  - Загрузка `.glb/.gltf`, `.obj`, `.fbx` для доработки, оптимизации и перетекстурирования.
+
+---
+
+## Этап 2 — UV-развёртка и 3D-рисование текстур (v0.3.0)
+
+Полный цикл текстурирования прямо внутри LuBench.
+
+- [ ] **UV Editor**
+  - Автоматическая развёртка (Box / Smart UV / Planar / Cylindrical projection).
+  - 2D UV-вьюпорт с перемещением, вращением, масштабированием и упаковкой островов (UV Packing).
+- [ ] **Нодовый генератор PBR-текстур (Procedural Texture Graph)**
+  - Граф нод в духе Substance Designer: Noise (Perlin / Voronoi / Cellular / Worley), Blend, Levels, Blur, Warp, Slope Blur, Height-to-Normal, Curvature, Ambient Occlusion.
+  - Выходные каналы: `Albedo`, `Normal`, `Roughness`, `Metalness`, `AO`, `Height`, `Emissive` (до 4K, бесшовный тайлинг).
+- [ ] **3D Texture Painting**
+  - Рисование кистью напрямую по поверхности 3D-модели (raycast → UV-координаты) со слоями, масками, режимами наложения и симметрией.
+- [ ] **Запекание карт (Texture Baking)**
+  - Запекание Ambient Occlusion, Curvature, World-Space Normal и High-Poly → Low-Poly Normal Map.
+
+---
+
+## Этап 3 — Визуальный Shader Graph и библиотека материалов (v0.4.0)
+
+Создание сложных игровых шейдеров без обязательного написания GLSL вручную (с двусторонним экспортом в код).
+
+- [ ] **Нодовый Shader Graph**
+  - Визуальный граф нод (Math, Vector, Noise, UV, Fresnel, Time, Texture Sample, PBR Output / Unlit Output) с мгновенной компиляцией в чистый GLSL для Three.js / LuminaEngine.
+- [ ] **Улучшенный Code Mode (GLSL IDE)**
+  - Подсветка синтаксиса GLSL, автодополнение стандартных uniforms/функций, подсветка строки с ошибкой компиляции WebGL.
+- [ ] **Библиотека материалов и шейдеров (Asset Browser)**
+  - Локальный каталог с миниатюрами, тегами, поиском и drag-and-drop на любой объект в сцене.
+- [ ] **Окружение и превью-освещение**
+  - Переключение HDRI-карт, студийных пресетов света, теней и пост-обработки (Bloom / ACES Tone Mapping) для точной оценки PBR.
+
+---
+
+## Этап 4 — Игровые ассеты, коллайдеры и интеграция с LuminaEngine (v0.5.0)
+
+Превращение LuBench в главный производственный инструмент для игр на LuminaEngine.
+
+- [ ] **Редактор игровых ассетов (`.luasset` / `.luprefab`)**
+  - Сборка готового игрового префаба: меш + LOD-уровни + материалы/шейдеры + физические коллайдеры (Box, Sphere, Capsule, Convex Hull) + параметры `RigidBody` + пользовательские теги и свойства.
+- [ ] **Генератор LOD и оптимизатор мешей**
+  - Автоматическое создание уровней детализации (`LOD0`, `LOD1`, `LOD2`), подсчёт draw calls / треугольников и предупреждения о тяжёлых ассетах.
+- [ ] **Live Link с LuminaEngine**
+  - Встроенный WebSocket-сервер в Rust-бэкенде Tauri: правка модели, текстуры или шейдера в LuBench в реальном времени обновляет ассет в запущенной игре на LuminaEngine.
+- [ ] **Проекты LuBench (`.lubench` Workspace)**
+  - Сохранение/открытие целых папок проектов через нативные диалоги ОС, автосохранение и резервные копии.
+
+---
+
+## Этап 5 — Анимация, риггинг и v1.0 Release
+
+- [ ] **Скелетная анимация и ключевые кадры (Timeline)**
+  - Простой риггинг (создание костей, автоматические веса) и таймлайн ключевых кадров (Transform / Morph / Shader uniform keyframes) с экспортом в `glTF` Animation Clips.
+- [ ] **Воксельный режим (Voxel Workbench)**
+  - Отдельный инструмент для быстрого создания стилизованных воксельных/low-poly ассетов с автоматическим greedy-meshing и запеканием палитры.
+- [ ] **Система плагинов и скриптинга**
+  - JS/TS API для пользовательских генераторов геометрии, процедурных пропсов и кастомных экспортеров.
+- [ ] **Релиз v1.0 (Windows / Linux / macOS)**
+  - Автоматическая сборка инсталляторов (`.msi` / `.nsis`, `.AppImage`, `.dmg`) через GitHub Actions и автообновление Tauri.
+

@@ -1,0 +1,105 @@
+import React, { useMemo, useState } from 'react';
+import { Check, Code2, Copy, Download, Package } from 'lucide-react';
+import { useStudioStore } from '../../store/useStudioStore';
+import {
+  exportLuminaAssetJson,
+  exportSceneAsGLB,
+  exportSceneAsOBJ,
+  generateLuminaSnippet,
+} from '../../utils/exporters';
+
+export const AssetHubWorkspace: React.FC = () => {
+  const { projectName, objects, textures, shaders, setStatusMessage } = useStudioStore();
+  const [copied, setCopied] = useState(false);
+
+  const snippet = useMemo(() => generateLuminaSnippet(projectName, objects), [projectName, objects]);
+
+  const handleGLB = async () => {
+    try {
+      await exportSceneAsGLB(projectName, objects, textures);
+      setStatusMessage(`Exported ${projectName}.glb`);
+    } catch (err) {
+      setStatusMessage(`GLB export failed: ${String(err)}`);
+    }
+  };
+
+  const handleOBJ = () => {
+    exportSceneAsOBJ(projectName, objects, textures);
+    setStatusMessage(`Exported ${projectName}.obj`);
+  };
+
+  const handleLuAsset = () => {
+    exportLuminaAssetJson(projectName, objects, textures, shaders);
+    setStatusMessage(`Exported ${projectName}.luasset.json for LuminaEngine`);
+  };
+
+  const copySnippet = async () => {
+    await navigator.clipboard.writeText(snippet);
+    setCopied(true);
+    setStatusMessage('Copied LuminaEngine code snippet to clipboard');
+    setTimeout(() => setCopied(false), 1800);
+  };
+
+  return (
+    <div className="panel-body" style={{ flex: 1, padding: 24, maxWidth: 1120, margin: '0 auto', width: '100%' }}>
+      <div className="card">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+          <div>
+            <h2 style={{ margin: 0, fontSize: 18 }}>
+              <Package size={18} style={{ verticalAlign: 'middle', marginRight: 8 }} />
+              Asset Export Hub — {projectName}
+            </h2>
+            <p style={{ margin: '6px 0 0', color: 'var(--text-muted)' }}>
+              Package meshes, PBR textures, custom GLSL shaders, and physics colliders for LuminaEngine v1.5+.
+            </p>
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button className="btn primary" onClick={handleLuAsset}>
+              <Download size={14} /> Export .luasset.json
+            </button>
+            <button className="btn" onClick={handleGLB}>
+              <Download size={14} /> Export .GLB
+            </button>
+            <button className="btn" onClick={handleOBJ}>
+              <Download size={14} /> Export .OBJ
+            </button>
+          </div>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 10, marginTop: 8 }}>
+          <div className="card" style={{ background: 'var(--bg-root)', padding: 10 }}>
+            <span className="section-title">3D Objects</span>
+            <strong style={{ fontSize: 20 }}>{objects.filter((o) => o.visible).length}</strong>
+          </div>
+          <div className="card" style={{ background: 'var(--bg-root)', padding: 10 }}>
+            <span className="section-title">Colliders</span>
+            <strong style={{ fontSize: 20 }}>{objects.filter((o) => o.collider.type !== 'none').length}</strong>
+          </div>
+          <div className="card" style={{ background: 'var(--bg-root)', padding: 10 }}>
+            <span className="section-title">PBR Textures</span>
+            <strong style={{ fontSize: 20 }}>{textures.length}</strong>
+          </div>
+          <div className="card" style={{ background: 'var(--bg-root)', padding: 10 }}>
+            <span className="section-title">GLSL Shaders</span>
+            <strong style={{ fontSize: 20 }}>{shaders.length}</strong>
+          </div>
+        </div>
+      </div>
+
+      <div className="card" style={{ flex: 1 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Code2 size={16} />
+            <strong>Generated LuminaEngine Integration Code</strong>
+          </div>
+          <button className="btn sm" onClick={copySnippet}>
+            {copied ? <Check size={13} /> : <Copy size={13} />}
+            {copied ? 'Copied' : 'Copy Code'}
+          </button>
+        </div>
+        <textarea className="code-editor" readOnly value={snippet} style={{ minHeight: 340 }} />
+      </div>
+    </div>
+  );
+};
+
