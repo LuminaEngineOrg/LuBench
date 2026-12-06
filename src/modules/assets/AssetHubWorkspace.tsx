@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Check, Code2, Copy, Download, Package } from 'lucide-react';
+import { Check, Code2, Copy, Download, FolderOpen, Package } from 'lucide-react';
 import { useStudioStore } from '../../store/useStudioStore';
 import {
   exportLuminaAssetJson,
@@ -9,7 +9,16 @@ import {
 } from '../../utils/exporters';
 
 export const AssetHubWorkspace: React.FC = () => {
-  const { projectName, objects, textures, shaders, setStatusMessage } = useStudioStore();
+  const {
+    projectName,
+    objects,
+    textures,
+    shaders,
+    saveDirectory,
+    directSaveToFolder,
+    setSettingsOpen,
+    setStatusMessage,
+  } = useStudioStore();
   const [copied, setCopied] = useState(false);
 
   const snippet = useMemo(() => generateLuminaSnippet(projectName, objects), [projectName, objects]);
@@ -25,21 +34,48 @@ export const AssetHubWorkspace: React.FC = () => {
 
   const handleGLB = async () => {
     try {
-      await exportSceneAsGLB(projectName, objects, textures);
-      setStatusMessage(`Exported ${projectName}.glb`);
+      const saved = await exportSceneAsGLB(
+        projectName,
+        objects,
+        textures,
+        saveDirectory,
+        directSaveToFolder
+      );
+      setStatusMessage(`Exported GLB → ${saved}`);
     } catch (err) {
       setStatusMessage(`GLB export failed: ${String(err)}`);
     }
   };
 
-  const handleOBJ = () => {
-    exportSceneAsOBJ(projectName, objects, textures);
-    setStatusMessage(`Exported ${projectName}.obj`);
+  const handleOBJ = async () => {
+    try {
+      const saved = await exportSceneAsOBJ(
+        projectName,
+        objects,
+        textures,
+        saveDirectory,
+        directSaveToFolder
+      );
+      setStatusMessage(`Exported OBJ → ${saved}`);
+    } catch (err) {
+      setStatusMessage(`OBJ export failed: ${String(err)}`);
+    }
   };
 
-  const handleLuAsset = () => {
-    exportLuminaAssetJson(projectName, objects, textures, shaders);
-    setStatusMessage(`Exported ${projectName}.luasset.json for LuminaEngine`);
+  const handleLuAsset = async () => {
+    try {
+      const saved = await exportLuminaAssetJson(
+        projectName,
+        objects,
+        textures,
+        shaders,
+        saveDirectory,
+        directSaveToFolder
+      );
+      setStatusMessage(`Exported LuminaEngine Asset → ${saved}`);
+    } catch (err) {
+      setStatusMessage(`Export failed: ${String(err)}`);
+    }
   };
 
   const copySnippet = async () => {
@@ -59,10 +95,15 @@ export const AssetHubWorkspace: React.FC = () => {
               Asset Export Hub — {projectName}
             </h2>
             <p style={{ margin: '6px 0 0', color: 'var(--text-muted)' }}>
-              Package edited meshes, PBR textures, custom GLSL shaders, and physics colliders for LuminaEngine v1.5+.
+              {saveDirectory && directSaveToFolder
+                ? `Direct Save Folder: ${saveDirectory}`
+                : 'Package edited meshes, PBR textures, custom GLSL shaders, and physics colliders for LuminaEngine v1.5+.'}
             </p>
           </div>
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button className="btn" onClick={() => setSettingsOpen(true)}>
+              <FolderOpen size={14} /> Save Folder
+            </button>
             <button className="btn primary" onClick={handleLuAsset}>
               <Download size={14} /> Export .luasset.json
             </button>

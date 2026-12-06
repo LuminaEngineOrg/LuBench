@@ -286,3 +286,4 @@ export const ModifierStackPanel: React.FC<Props> = ({ object }) => {
     </div>
   );
 };
+

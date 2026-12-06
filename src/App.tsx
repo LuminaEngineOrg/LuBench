@@ -1,10 +1,27 @@
 import React, { useEffect } from 'react';
-import { Box, Image as ImageIcon, Moon, Package, Redo2, Sparkles, Sun, Undo2 } from 'lucide-react';
-import { useStudioStore, type StudioTab } from './store/useStudioStore';
+import {
+  Box,
+  Image as ImageIcon,
+  Moon,
+  Package,
+  Redo2,
+  Settings,
+  Sparkles,
+  Sun,
+  Undo2,
+} from 'lucide-react';
+import {
+  useStudioStore,
+  type LightingPresetId,
+  type PrimitiveType,
+  type StudioTab,
+} from './store/useStudioStore';
 import { ModelerWorkspace } from './modules/modeler/ModelerWorkspace';
 import { TextureWorkspace } from './modules/textures/TextureWorkspace';
 import { ShaderWorkspace } from './modules/shaders/ShaderWorkspace';
 import { AssetHubWorkspace } from './modules/assets/AssetHubWorkspace';
+import { SettingsModal } from './components/SettingsModal';
+import { listenMcpCommands, syncMcpSceneState } from './utils/tauriBridge';
 
 const TABS: { id: StudioTab; label: string; icon: React.ReactNode }[] = [
   { id: 'modeler', label: '3D Modeler', icon: <Box size={14} /> },
@@ -23,17 +40,63 @@ export const App: React.FC = () => {
     setProjectName,
     statusMessage,
     objects,
+    textures,
+    shaders,
     undoStack,
     redoStack,
     undo,
     redo,
+    mcpRunning,
+    setSettingsOpen,
   } = useStudioStore();
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
-  // Global Studio Undo/Redo across non-Modeler tabs (Modeler handles its own when mounted)
+  // Sync compact scene snapshot to Rust MCP server whenever scene changes
+  useEffect(() => {
+    syncMcpSceneState({
+      projectName,
+      objectCount: objects.length,
+      objects: objects.map((o) => ({
+        id: o.id,
+        name: o.name,
+        primitive: o.primitive,
+        visible: o.visible,
+        triangles: o.customMesh ? Math.floor(o.customMesh.positions.length / 9) : 0,
+        modifiers: o.modifiers.map((m) => m.type),
+        position: o.position,
+        scale: o.scale,
+      })),
+      textures: textures.map((t) => ({ id: t.id, name: t.name, size: t.size })),
+      shaders: shaders.map((s) => ({ id: s.id, name: s.name })),
+    });
+  }, [projectName, objects, textures, shaders]);
+
+  // Subscribe to MCP tool commands emitted by the local Tauri MCP server
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    listenMcpCommands(({ tool, arguments: args }) => {
+      const st = useStudioStore.getState();
+      if (tool === 'add_primitive' && typeof args.primitive === 'string') {
+        st.addObject(args.primitive as PrimitiveType);
+      } else if (tool === 'set_lighting' && typeof args.preset === 'string') {
+        st.setLightingPreset(args.preset as LightingPresetId);
+      } else if (tool === 'join_selected_objects') {
+        st.joinObjects(st.selectedObjectIds, false);
+      }
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  // Global Studio Undo/Redo across non-Modeler tabs
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
       if (useStudioStore.getState().activeTab === 'modeler') return;
@@ -109,7 +172,16 @@ export const App: React.FC = () => {
             {theme === 'dark' ? <Sun size={13} /> : <Moon size={13} />}
             {theme === 'dark' ? 'Light' : 'Dark'}
           </button>
-          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>v0.2.0</span>
+          <button
+            className="btn sm"
+            onClick={() => setSettingsOpen(true)}
+            title="Settings, Save Folder, MCP Server & Primitives"
+          >
+            <Settings size={13} />
+            Settings
+            {mcpRunning && <span className="status-dot on" />}
+          </button>
+          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>v0.2.1</span>
         </div>
       </header>
 
@@ -123,9 +195,11 @@ export const App: React.FC = () => {
       <footer className="statusbar">
         <span>{statusMessage}</span>
         <span>
-          Objects: {objects.length} • Fly: [RMB + WASD/Q/E/Shift] • Focus: [F] • Box Select: [B] • Modes: [1/2/3]
+          Objects: {objects.length} • Fly: [RMB+WASD] • Isolate: [/] • Join: [Ctrl+J] • X-Ray: [Alt+Z] • Box: [B]
         </span>
       </footer>
+
+      <SettingsModal />
     </div>
   );
 };

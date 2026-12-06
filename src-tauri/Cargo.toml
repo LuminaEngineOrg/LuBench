@@ -1,6 +1,6 @@
 [package]
 name = "lubench"
-version = "0.1.0"
+version = "0.2.1"
 description = "Desktop 3D modeling, PBR texture, GLSL shader, and game asset studio for LuminaEngine"
 authors = ["Nazaryan A.K. (@SL1dee36)"]
 license = "GPL-3.0"

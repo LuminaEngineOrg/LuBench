@@ -307,3 +307,4 @@ export function evaluateBooleanCSG(
   a.invert();
   return polygonsToEditableMesh(a.allPolygons());
 }
+

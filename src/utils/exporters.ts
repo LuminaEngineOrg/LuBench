@@ -7,8 +7,38 @@ import {
   editableMeshToGeometry,
 } from './meshEditor';
 import { evaluateModifierStack } from './modifiers';
+import { isTauriRuntime, joinPath, writeBinaryToDisk, writeTextToDisk } from './tauriBridge';
 
 export { createPrimitiveGeometry };
+
+export async function saveTextFile(
+  filename: string,
+  text: string,
+  saveDirectory?: string,
+  directSave = true
+): Promise<string> {
+  if (isTauriRuntime() && directSave && saveDirectory && saveDirectory.trim().length > 0) {
+    const fullPath = joinPath(saveDirectory, filename);
+    return await writeTextToDisk(fullPath, text);
+  }
+  downloadBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), filename);
+  return filename;
+}
+
+export async function saveBinaryFile(
+  filename: string,
+  bytes: Uint8Array,
+  mime: string,
+  saveDirectory?: string,
+  directSave = true
+): Promise<string> {
+  if (isTauriRuntime() && directSave && saveDirectory && saveDirectory.trim().length > 0) {
+    const fullPath = joinPath(saveDirectory, filename);
+    return await writeBinaryToDisk(fullPath, bytes);
+  }
+  downloadBlob(new Blob([bytes.buffer as ArrayBuffer], { type: mime }), filename);
+  return filename;
+}
 
 export function buildGeometryForObject(
   obj: SceneObject,
@@ -98,22 +128,39 @@ export function downloadBlob(blob: Blob, filename: string) {
 export async function exportSceneAsGLB(
   projectName: string,
   objects: SceneObject[],
-  textures: TextureAsset[]
-): Promise<void> {
+  textures: TextureAsset[],
+  saveDirectory?: string,
+  directSave = true
+): Promise<string> {
   const group = buildExportGroup(objects, textures);
   const exporter = new GLTFExporter();
 
-  await new Promise<void>((resolve, reject) => {
+  return await new Promise<string>((resolve, reject) => {
     exporter.parse(
       group,
-      (result) => {
-        if (result instanceof ArrayBuffer) {
-          downloadBlob(new Blob([result], { type: 'model/gltf-binary' }), `${projectName}.glb`);
-          resolve();
-        } else {
-          const json = JSON.stringify(result, null, 2);
-          downloadBlob(new Blob([json], { type: 'application/json' }), `${projectName}.gltf`);
-          resolve();
+      async (result) => {
+        try {
+          if (result instanceof ArrayBuffer) {
+            const saved = await saveBinaryFile(
+              `${projectName}.glb`,
+              new Uint8Array(result),
+              'model/gltf-binary',
+              saveDirectory,
+              directSave
+            );
+            resolve(saved);
+          } else {
+            const json = JSON.stringify(result, null, 2);
+            const saved = await saveTextFile(
+              `${projectName}.gltf`,
+              json,
+              saveDirectory,
+              directSave
+            );
+            resolve(saved);
+          }
+        } catch (err) {
+          reject(err);
         }
       },
       (err) => reject(err),
@@ -122,15 +169,17 @@ export async function exportSceneAsGLB(
   });
 }
 
-export function exportSceneAsOBJ(
+export async function exportSceneAsOBJ(
   projectName: string,
   objects: SceneObject[],
-  textures: TextureAsset[]
-) {
+  textures: TextureAsset[],
+  saveDirectory?: string,
+  directSave = true
+): Promise<string> {
   const group = buildExportGroup(objects, textures);
   const exporter = new OBJExporter();
   const objText = exporter.parse(group);
-  downloadBlob(new Blob([objText], { type: 'text/plain;charset=utf-8' }), `${projectName}.obj`);
+  return await saveTextFile(`${projectName}.obj`, objText, saveDirectory, directSave);
 }
 
 export function buildLuminaAssetManifest(
@@ -164,15 +213,17 @@ export function buildLuminaAssetManifest(
   };
 }
 
-export function exportLuminaAssetJson(
+export async function exportLuminaAssetJson(
   projectName: string,
   objects: SceneObject[],
   textures: TextureAsset[],
-  shaders: ShaderAsset[]
-) {
+  shaders: ShaderAsset[],
+  saveDirectory?: string,
+  directSave = true
+): Promise<string> {
   const manifest = buildLuminaAssetManifest(projectName, objects, textures, shaders);
   const text = JSON.stringify(manifest, null, 2);
-  downloadBlob(new Blob([text], { type: 'application/json' }), `${projectName}.luasset.json`);
+  return await saveTextFile(`${projectName}.luasset.json`, text, saveDirectory, directSave);
 }
 
 export function generateLuminaSnippet(projectName: string, objects: SceneObject[]): string {

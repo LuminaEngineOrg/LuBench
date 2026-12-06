@@ -7,11 +7,13 @@ import {
   ArrowUpFromLine,
   Box,
   BoxSelect,
+  Combine,
   Compass,
   Copy,
   Dot,
   Eye,
   EyeOff,
+  Focus,
   GitMerge,
   Globe,
   Grid3x3,
@@ -25,11 +27,14 @@ import {
   Pentagon,
   Redo2,
   RotateCw,
+  Save,
+  ScanEye,
   Scissors,
   SquareDashed,
   Sun,
   Trash2,
   Undo2,
+  Ungroup,
   Upload,
 } from 'lucide-react';
 import {
@@ -165,6 +170,9 @@ function createMaterialForObject(
         transparent: true,
         side: THREE.DoubleSide,
         wireframe: obj.material.wireframe,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1,
         uniforms: {
           uTime: { value: 0 },
           uColorA: { value: new THREE.Color(sh.uniforms.colorA) },
@@ -187,6 +195,9 @@ function createMaterialForObject(
     wireframe: obj.material.wireframe,
     flatShading: obj.material.flatShading,
     side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
   };
 
   if (obj.material.textureId) {
@@ -238,6 +249,10 @@ export const ModelerWorkspace: React.FC = () => {
     undoStack,
     redoStack,
     selectedObjectId,
+    selectedObjectIds,
+    isolatedObjectId,
+    xrayMode,
+    customPrimitives,
     editorMode,
     editSubMode,
     transformMode,
@@ -270,6 +285,8 @@ export const ModelerWorkspace: React.FC = () => {
     setTransformSpace,
     toggleGrid,
     toggleAxes,
+    toggleXrayMode,
+    toggleIsolateObject,
     setSelectedEdgeKeys,
     setSelectedFaceIndices,
     setSelectCoplanarFaces,
@@ -294,6 +311,10 @@ export const ModelerWorkspace: React.FC = () => {
     importMeshes,
     duplicateObject,
     removeObject,
+    joinObjects,
+    separateSelectedObject,
+    saveObjectAsPrimitive,
+    spawnCustomPrimitive,
     updateObject,
     updateObjectMesh,
     setObjectSegments,
@@ -342,6 +363,7 @@ export const ModelerWorkspace: React.FC = () => {
     objectId: string;
     baseMesh: EditableMeshData;
     vertexKeys: Set<string>;
+    initialEdgeKeys: string[];
     startWorldPos: THREE.Vector3;
     invObjectMatrix: THREE.Matrix4;
   } | null>(null);
@@ -702,7 +724,7 @@ export const ModelerWorkspace: React.FC = () => {
       color: 0x62a8ff,
       size: 7,
       sizeAttenuation: false,
-      depthTest: false,
+      depthTest: true,
     });
     const allVertsPts = new THREE.Points(new THREE.BufferGeometry(), allVertsMat);
     allVertsPts.visible = false;
@@ -714,7 +736,7 @@ export const ModelerWorkspace: React.FC = () => {
       color: 0xff8c1a,
       size: 11,
       sizeAttenuation: false,
-      depthTest: false,
+      depthTest: true,
     });
     const selVertsPts = new THREE.Points(new THREE.BufferGeometry(), selVertsMat);
     selVertsPts.visible = false;
@@ -725,7 +747,7 @@ export const ModelerWorkspace: React.FC = () => {
     const allEdgesMat = new THREE.LineBasicMaterial({
       color: 0x4f8cff,
       transparent: true,
-      opacity: 0.55,
+      opacity: 0.65,
       depthTest: true,
     });
     const allEdgesLines = new THREE.LineSegments(new THREE.BufferGeometry(), allEdgesMat);
@@ -736,7 +758,7 @@ export const ModelerWorkspace: React.FC = () => {
 
     const selEdgesMat = new THREE.LineBasicMaterial({
       color: 0xff9f1c,
-      depthTest: false,
+      depthTest: true,
     });
     const selEdgesLines = new THREE.LineSegments(new THREE.BufferGeometry(), selEdgesMat);
     selEdgesLines.visible = false;
@@ -766,7 +788,7 @@ export const ModelerWorkspace: React.FC = () => {
       lastY: 0,
       yaw: 0,
       pitch: 0,
-      speed: 6.0,
+      speed: useStudioStore.getState().defaultFlySpeed,
       orbitDist: 8.0,
       keys: new Set<string>(),
     };
@@ -844,6 +866,7 @@ export const ModelerWorkspace: React.FC = () => {
           objectId: obj.id,
           baseMesh: { positions: [...baseMesh.positions], uvs: [...baseMesh.uvs] },
           vertexKeys: vKeys,
+          initialEdgeKeys: [...st.selectedEdgeKeys],
           startWorldPos: subPivot.position.clone(),
           invObjectMatrix: mesh.matrixWorld.clone().invert(),
         };
@@ -857,7 +880,7 @@ export const ModelerWorkspace: React.FC = () => {
       if (!attached) return;
       const st = useStudioStore.getState();
 
-      // Live Sub-element Gizmo Drag in Edit Mode
+      // Live Sub-element Gizmo Drag in Edit Mode (preserves Vertex, Edge, AND Face selection!)
       if (attached === subPivot && subDragRef.current?.active) {
         const drag = subDragRef.current;
         const curWorld = subPivot.position.clone();
@@ -872,9 +895,15 @@ export const ModelerWorkspace: React.FC = () => {
         const localNow = curWorld.clone().applyMatrix4(drag.invObjectMatrix);
         const localDelta = localNow.sub(localStart);
 
-        const { mesh, nextVertexKeys } = translateVertices(drag.baseMesh, drag.vertexKeys, localDelta);
+        const { mesh, nextVertexKeys, nextEdgeKeys } = translateVertices(
+          drag.baseMesh,
+          drag.vertexKeys,
+          localDelta,
+          drag.initialEdgeKeys
+        );
         st.updateObjectMesh(drag.objectId, mesh, {
           vertexKeys: st.editSubMode === 'vertex' ? nextVertexKeys : undefined,
+          edgeKeys: st.editSubMode === 'edge' ? nextEdgeKeys : undefined,
           skipHistory: true,
         });
         return;
@@ -910,9 +939,22 @@ export const ModelerWorkspace: React.FC = () => {
     scene.add(tControls.getHelper());
     transformControlsRef.current = tControls;
 
-    // --- Raycasting & Screen Projection Helpers ---
+    // --- Raycasting, Occlusion & Screen Projection Helpers ---
     const raycaster = new THREE.Raycaster();
+    const occlusionRay = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
+
+    const isPointVisible = (worldPos: THREE.Vector3, targetMesh: THREE.Mesh): boolean => {
+      if (useStudioStore.getState().xrayMode) return true;
+      const dir = worldPos.clone().sub(camera.position);
+      const dist = dir.length();
+      if (dist < 1e-4) return true;
+      dir.divideScalar(dist);
+      occlusionRay.set(camera.position, dir);
+      const hits = occlusionRay.intersectObject(targetMesh, false);
+      if (hits.length === 0) return true;
+      return hits[0].distance >= dist - 0.04;
+    };
 
     const projectWorldToScreen = (worldPos: THREE.Vector3, rect: DOMRect) => {
       const ndc = worldPos.clone().project(camera);
@@ -1049,7 +1091,8 @@ export const ModelerWorkspace: React.FC = () => {
       const inBox = (localPos: THREE.Vector3) => {
         const w = localPos.clone().applyMatrix4(currentMesh.matrixWorld);
         const s = projectWorldToScreen(w, rect);
-        return s.inFront && s.x >= minX && s.x <= maxX && s.y >= minY && s.y <= maxY;
+        if (!s.inFront || s.x < minX || s.x > maxX || s.y < minY || s.y > maxY) return false;
+        return isPointVisible(w, currentMesh);
       };
 
       if (st.editSubMode === 'vertex') {
@@ -1112,7 +1155,8 @@ export const ModelerWorkspace: React.FC = () => {
         return;
       }
 
-      if (ev.button !== 0 || tControls.dragging || fly.active) return;
+      // Guard: never let a gizmo click fall through to mesh faces behind the gizmo!
+      if (ev.button !== 0 || tControls.dragging || tControls.axis !== null || fly.active) return;
       const st = useStudioStore.getState();
 
       // Box / Marquee Selection in Edit Mode
@@ -1133,7 +1177,7 @@ export const ModelerWorkspace: React.FC = () => {
         const hit = getHitOnMeshes(ev);
         if (hit) {
           const hitId = hit.object.userData.studioId as string | undefined;
-          if (hitId) st.selectObject(hitId);
+          if (hitId) st.selectObject(hitId, ev.ctrlKey || ev.metaKey);
         }
         return;
       }
@@ -1148,18 +1192,23 @@ export const ModelerWorkspace: React.FC = () => {
       const clickX = ev.clientX - rect.left;
       const clickY = ev.clientY - rect.top;
 
-      // Edit Mode: Vertex Picking
+      // Edit Mode: Visible-Only Vertex Picking (respects occlusion unless X-Ray is ON)
       if (st.editorMode === 'edit' && st.editSubMode === 'vertex') {
         currentMesh.updateMatrixWorld();
         const verts = extractUniqueVertices(editable);
         let bestKey: string | null = null;
-        let bestDist = 18;
+        let bestScore = Infinity;
         for (const v of verts) {
-          const s = projectWorldToScreen(v.position.clone().applyMatrix4(currentMesh.matrixWorld), rect);
+          const worldPos = v.position.clone().applyMatrix4(currentMesh.matrixWorld);
+          const s = projectWorldToScreen(worldPos, rect);
           if (!s.inFront) continue;
           const d = Math.hypot(s.x - clickX, s.y - clickY);
-          if (d < bestDist) {
-            bestDist = d;
+          if (d >= 18) continue;
+          if (!isPointVisible(worldPos, currentMesh)) continue;
+          const camDist = camera.position.distanceTo(worldPos);
+          const score = d + camDist * 0.15;
+          if (score < bestScore) {
+            bestScore = score;
             bestKey = v.key;
           }
         }
@@ -1176,19 +1225,32 @@ export const ModelerWorkspace: React.FC = () => {
         return;
       }
 
-      // Edit Mode: Edge Picking (+ Alt+Click Loop Select)
+      // Edit Mode: Visible-Only Edge Picking (+ Alt+Click Loop Select)
       if (st.editorMode === 'edit' && st.editSubMode === 'edge') {
         currentMesh.updateMatrixWorld();
         const edges = extractUniqueEdges(editable);
         let bestKey: string | null = null;
-        let bestDist = 14;
+        let bestScore = Infinity;
         for (const e of edges) {
-          const sa = projectWorldToScreen(e.a.clone().applyMatrix4(currentMesh.matrixWorld), rect);
-          const sb = projectWorldToScreen(e.b.clone().applyMatrix4(currentMesh.matrixWorld), rect);
+          const wa = e.a.clone().applyMatrix4(currentMesh.matrixWorld);
+          const wb = e.b.clone().applyMatrix4(currentMesh.matrixWorld);
+          const sa = projectWorldToScreen(wa, rect);
+          const sb = projectWorldToScreen(wb, rect);
           if (!sa.inFront || !sb.inFront) continue;
           const d = pointToSegmentDist2D(clickX, clickY, sa.x, sa.y, sb.x, sb.y);
-          if (d < bestDist) {
-            bestDist = d;
+          if (d >= 14) continue;
+          const mid = wa.clone().add(wb).multiplyScalar(0.5);
+          if (
+            !isPointVisible(mid, currentMesh) &&
+            !isPointVisible(wa, currentMesh) &&
+            !isPointVisible(wb, currentMesh)
+          ) {
+            continue;
+          }
+          const camDist = camera.position.distanceTo(mid);
+          const score = d + camDist * 0.15;
+          if (score < bestScore) {
+            bestScore = score;
             bestKey = e.key;
           }
         }
@@ -1345,6 +1407,21 @@ export const ModelerWorkspace: React.FC = () => {
       }
 
       const st = useStudioStore.getState();
+      if (ev.altKey && ev.code === 'KeyZ') {
+        ev.preventDefault();
+        st.toggleXrayMode();
+        return;
+      }
+      if ((ev.ctrlKey || ev.metaKey) && ev.code === 'KeyJ') {
+        ev.preventDefault();
+        st.joinObjects(st.selectedObjectIds, false);
+        return;
+      }
+      if (ev.code === 'Slash' || ev.code === 'NumpadDivide') {
+        ev.preventDefault();
+        st.toggleIsolateObject();
+        return;
+      }
       if (ev.code === 'KeyB' && st.editorMode === 'edit') {
         st.setBoxSelectActive(!st.boxSelectActive);
         return;
@@ -1569,7 +1646,7 @@ export const ModelerWorkspace: React.FC = () => {
         mesh.material.needsUpdate = true;
       }
 
-      mesh.visible = obj.visible;
+      mesh.visible = obj.visible && (!isolatedObjectId || isolatedObjectId === obj.id);
       if (!tControls.dragging || tControls.object !== mesh) {
         mesh.position.set(obj.position.x, obj.position.y, obj.position.z);
         mesh.rotation.set(
@@ -1580,7 +1657,24 @@ export const ModelerWorkspace: React.FC = () => {
         mesh.scale.set(obj.scale.x, obj.scale.y, obj.scale.z);
       }
     }
-  }, [objects, selectedObjectId, textures, shaders, editorMode]);
+  }, [objects, selectedObjectId, isolatedObjectId, textures, shaders, editorMode]);
+
+  // --- Sync X-Ray Depth Test on Edit Overlays ---
+  useEffect(() => {
+    const dt = !xrayMode;
+    if (allVerticesPointsRef.current) {
+      (allVerticesPointsRef.current.material as THREE.PointsMaterial).depthTest = dt;
+    }
+    if (selVerticesPointsRef.current) {
+      (selVerticesPointsRef.current.material as THREE.PointsMaterial).depthTest = dt;
+    }
+    if (allEdgesLinesRef.current) {
+      (allEdgesLinesRef.current.material as THREE.LineBasicMaterial).depthTest = dt;
+    }
+    if (selEdgesLinesRef.current) {
+      (selEdgesLinesRef.current.material as THREE.LineBasicMaterial).depthTest = dt;
+    }
+  }, [xrayMode]);
 
   // --- Sync Edit Overlays (Vertices / Edges / Faces) & Live Gizmo Attachment ---
   useEffect(() => {
@@ -1780,59 +1874,145 @@ export const ModelerWorkspace: React.FC = () => {
         />
       </div>
 
+      {customPrimitives.length > 0 && (
+        <>
+          <div className="divider" />
+          <div>
+            <div className="section-title">Custom Primitives ({customPrimitives.length})</div>
+            <div className="primitive-grid">
+              {customPrimitives.map((cp) => (
+                <button
+                  key={cp.id}
+                  className="btn sm"
+                  title={`Spawn "${cp.name}" (${Math.floor(cp.mesh.positions.length / 9)} tris)`}
+                  onClick={() => spawnCustomPrimitive(cp.id)}
+                >
+                  <Box size={11} />
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {cp.name}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </>
+      )}
+
       <div className="divider" />
 
       <div>
-        <div className="section-title">Objects ({objects.length})</div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+          <div className="section-title" style={{ margin: 0 }}>
+            Objects ({objects.length})
+          </div>
+          {selectedObjectIds.length > 1 && (
+            <span className="badge-pill">{selectedObjectIds.length} sel</span>
+          )}
+        </div>
+        <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginBottom: 6 }}>
+          Ctrl+Click to multi-select for Join / Weld.
+        </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-          {objects.map((obj) => (
-            <div
-              key={obj.id}
-              className={`list-item ${obj.id === selectedObjectId ? 'selected' : ''}`}
-              onClick={() => selectObject(obj.id)}
-            >
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {obj.name}
-                {obj.modifiers.length > 0 && (
-                  <span style={{ color: 'var(--text-muted)', fontSize: 10, marginLeft: 5 }}>
-                    [{obj.modifiers.length}m]
-                  </span>
-                )}
-              </span>
-              <div style={{ display: 'flex', gap: 3 }}>
-                <button
-                  className="btn icon-only"
-                  title="Toggle Visibility"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    updateObject(obj.id, { visible: !obj.visible });
-                  }}
-                >
-                  {obj.visible ? <Eye size={12} /> : <EyeOff size={12} />}
-                </button>
-                <button
-                  className="btn icon-only"
-                  title="Duplicate"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    duplicateObject(obj.id);
-                  }}
-                >
-                  <Copy size={12} />
-                </button>
-                <button
-                  className="btn icon-only danger"
-                  title="Delete"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    removeObject(obj.id);
-                  }}
-                >
-                  <Trash2 size={12} />
-                </button>
+          {objects.map((obj) => {
+            const isSelected = selectedObjectIds.includes(obj.id);
+            const isIsolated = isolatedObjectId === obj.id;
+            return (
+              <div
+                key={obj.id}
+                className={`list-item ${isSelected ? 'selected' : ''}`}
+                onClick={(e) => selectObject(obj.id, e.ctrlKey || e.metaKey)}
+              >
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {isIsolated && <strong style={{ marginRight: 4 }}>[ISO]</strong>}
+                  {obj.name}
+                  {obj.modifiers.length > 0 && (
+                    <span style={{ color: 'var(--text-muted)', fontSize: 10, marginLeft: 5 }}>
+                      [{obj.modifiers.length}m]
+                    </span>
+                  )}
+                </span>
+                <div style={{ display: 'flex', gap: 3 }}>
+                  <button
+                    className={`btn icon-only ${isIsolated ? 'primary' : ''}`}
+                    title="Isolate Object (/)"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleIsolateObject(obj.id);
+                    }}
+                  >
+                    <Focus size={12} />
+                  </button>
+                  <button
+                    className="btn icon-only"
+                    title="Toggle Visibility"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      updateObject(obj.id, { visible: !obj.visible });
+                    }}
+                  >
+                    {obj.visible ? <Eye size={12} /> : <EyeOff size={12} />}
+                  </button>
+                  <button
+                    className="btn icon-only"
+                    title="Duplicate"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      duplicateObject(obj.id);
+                    }}
+                  >
+                    <Copy size={12} />
+                  </button>
+                  <button
+                    className="btn icon-only danger"
+                    title="Delete"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      removeObject(obj.id);
+                    }}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
+        </div>
+
+        <div className="tool-grid" style={{ marginTop: 8 }}>
+          <button
+            className="btn sm primary"
+            disabled={selectedObjectIds.length < 2}
+            onClick={() => joinObjects(selectedObjectIds, false)}
+            title="Join selected objects into 1 editable mesh (Ctrl+J)"
+          >
+            <Combine size={12} /> Join ({selectedObjectIds.length})
+          </button>
+          <button
+            className="btn sm"
+            disabled={selectedObjectIds.length < 2}
+            onClick={() => joinObjects(selectedObjectIds, true)}
+            title="Boolean CSG Union Weld selected objects"
+          >
+            <GitMerge size={12} /> CSG Weld
+          </button>
+          <button
+            className="btn sm"
+            disabled={!selectedObj}
+            onClick={separateSelectedObject}
+            title="Separate disconnected parts into separate objects"
+          >
+            <Ungroup size={12} /> Separate
+          </button>
+          <button
+            className="btn sm"
+            disabled={!selectedObj}
+            onClick={() => {
+              if (selectedObj) saveObjectAsPrimitive(selectedObj.id);
+            }}
+            title="Save selected object to Custom Primitives library"
+          >
+            <Save size={12} /> Save Prim
+          </button>
         </div>
       </div>
 
@@ -2023,8 +2203,24 @@ export const ModelerWorkspace: React.FC = () => {
               >
                 <BoxSelect size={13} />
               </button>
+              <button
+                className={`btn sm ${xrayMode ? 'active' : ''}`}
+                onClick={toggleXrayMode}
+                title="Toggle X-Ray (Alt+Z): OFF = visible front points only"
+              >
+                <ScanEye size={13} /> {xrayMode ? 'X-Ray' : 'Vis'}
+              </button>
             </>
           )}
+
+          <button
+            className={`btn sm ${isolatedObjectId ? 'primary' : ''}`}
+            disabled={!selectedObj && !isolatedObjectId}
+            onClick={() => toggleIsolateObject()}
+            title="Isolate Selected Object (/)"
+          >
+            <Focus size={13} /> {isolatedObjectId ? 'Exit Iso' : 'Isolate'}
+          </button>
         </div>
 
         {/* Transform / Snapping / Lighting */}

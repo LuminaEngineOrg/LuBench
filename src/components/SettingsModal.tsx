@@ -1,0 +1,541 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Box,
+  Check,
+  Copy,
+  Download,
+  FolderOpen,
+  Play,
+  Plus,
+  Save,
+  Server,
+  Settings,
+  Square,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { useStudioStore, type CustomPrimitiveAsset } from '../store/useStudioStore';
+import {
+  getMcpStatus,
+  isTauriRuntime,
+  listFilesInDir,
+  pickSaveFolder,
+  readTextFromDisk,
+  startMcpServer,
+  stopMcpServer,
+} from '../utils/tauriBridge';
+import { saveTextFile } from '../utils/exporters';
+
+type SettingsSection = 'general' | 'mcp' | 'primitives';
+
+export const SettingsModal: React.FC = () => {
+  const {
+    settingsOpen,
+    setSettingsOpen,
+    theme,
+    setTheme,
+    projectName,
+    saveDirectory,
+    setSaveDirectory,
+    directSaveToFolder,
+    setDirectSaveToFolder,
+    mcpPort,
+    setMcpPort,
+    mcpRunning,
+    setMcpRunning,
+    xrayMode,
+    toggleXrayMode,
+    defaultFlySpeed,
+    setDefaultFlySpeed,
+    selectedObjectId,
+    objects,
+    customPrimitives,
+    saveObjectAsPrimitive,
+    loadCustomPrimitive,
+    unloadCustomPrimitive,
+    spawnCustomPrimitive,
+    serializeProject,
+    loadProjectJson,
+    setStatusMessage,
+  } = useStudioStore();
+
+  const [section, setSection] = useState<SettingsSection>('general');
+  const [primName, setPrimName] = useState('');
+  const [mcpError, setMcpError] = useState<string | null>(null);
+  const [copiedConfig, setCopiedConfig] = useState(false);
+
+  const primFileRef = useRef<HTMLInputElement | null>(null);
+  const projectFileRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    getMcpStatus()
+      .then((info) => {
+        setMcpRunning(info.running);
+        if (info.port) setMcpPort(info.port);
+      })
+      .catch(() => {});
+  }, [settingsOpen, setMcpPort, setMcpRunning]);
+
+  if (!settingsOpen) return null;
+
+  const selectedObj = objects.find((o) => o.id === selectedObjectId) ?? null;
+
+  const handleBrowseFolder = async () => {
+    try {
+      const picked = await pickSaveFolder();
+      if (picked) setSaveDirectory(picked);
+      else if (!isTauriRuntime()) {
+        setStatusMessage('Native folder dialog works in Tauri desktop app — enter path manually in web mode');
+      }
+    } catch (err) {
+      setStatusMessage(`Folder picker failed: ${String(err)}`);
+    }
+  };
+
+  const handleToggleMcp = async () => {
+    setMcpError(null);
+    try {
+      if (mcpRunning) {
+        const st = await stopMcpServer();
+        setMcpRunning(st.running);
+        setStatusMessage('LuBench MCP server stopped');
+      } else {
+        const st = await startMcpServer(mcpPort);
+        setMcpRunning(st.running);
+        setStatusMessage(`LuBench MCP server running at ${st.endpoint}`);
+      }
+    } catch (err) {
+      setMcpError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const mcpConfigSnippet = JSON.stringify(
+    {
+      mcpServers: {
+        lubench: {
+          serverUrl: `http://127.0.0.1:${mcpPort}/mcp`,
+        },
+      },
+    },
+    null,
+    2
+  );
+
+  const copyMcpConfig = async () => {
+    await navigator.clipboard.writeText(mcpConfigSnippet);
+    setCopiedConfig(true);
+    setTimeout(() => setCopiedConfig(false), 1800);
+  };
+
+  const handleSaveSelectedPrimitive = async () => {
+    if (!selectedObj) {
+      setStatusMessage('Select a 3D object first to save it as a primitive');
+      return;
+    }
+    const asset = saveObjectAsPrimitive(selectedObj.id, primName || selectedObj.name);
+    if (!asset) return;
+    setPrimName('');
+
+    const payload = JSON.stringify({ format: 'luprim', version: '1.0', ...asset }, null, 2);
+    const safeName = asset.name.replace(/[^a-zA-Z0-9_-]/g, '_');
+    try {
+      const savedPath = await saveTextFile(
+        `${safeName}.luprim.json`,
+        payload,
+        saveDirectory,
+        directSaveToFolder
+      );
+      setStatusMessage(`Saved primitive "${asset.name}" → ${savedPath}`);
+    } catch (err) {
+      setStatusMessage(`Saved in library, disk write error: ${String(err)}`);
+    }
+  };
+
+  const handleExportPrimitiveFile = async (asset: CustomPrimitiveAsset) => {
+    const payload = JSON.stringify({ format: 'luprim', version: '1.0', ...asset }, null, 2);
+    const safeName = asset.name.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const saved = await saveTextFile(
+      `${safeName}.luprim.json`,
+      payload,
+      saveDirectory,
+      directSaveToFolder
+    );
+    setStatusMessage(`Exported primitive → ${saved}`);
+  };
+
+  const handleLoadPrimitiveFiles = async (files: FileList | null) => {
+    if (!files) return;
+    for (const file of Array.from(files)) {
+      try {
+        const parsed = JSON.parse(await file.text());
+        if (!parsed.mesh?.positions) throw new Error('Missing mesh.positions');
+        loadCustomPrimitive({
+          id: parsed.id ?? 'prim',
+          name: parsed.name ?? file.name.replace(/\.luprim\.json$/i, ''),
+          createdAt: parsed.createdAt ?? new Date().toISOString(),
+          mesh: parsed.mesh,
+          material: parsed.material,
+          collider: parsed.collider ?? { type: 'box', bodyType: 'dynamic' },
+          scale: parsed.scale ?? { x: 1, y: 1, z: 1 },
+        });
+      } catch (err) {
+        setStatusMessage(`Failed to load primitive ${file.name}: ${String(err)}`);
+      }
+    }
+  };
+
+  const handleScanFolderPrimitives = async () => {
+    if (!saveDirectory) {
+      setStatusMessage('Choose a Save Directory in General settings first');
+      return;
+    }
+    try {
+      const files = await listFilesInDir(saveDirectory, '.luprim.json');
+      let loaded = 0;
+      for (const f of files) {
+        const txt = await readTextFromDisk(f);
+        const parsed = JSON.parse(txt);
+        if (parsed.mesh?.positions) {
+          loadCustomPrimitive({
+            id: parsed.id ?? 'prim',
+            name: parsed.name ?? 'Primitive',
+            createdAt: parsed.createdAt ?? new Date().toISOString(),
+            mesh: parsed.mesh,
+            material: parsed.material,
+            collider: parsed.collider ?? { type: 'box', bodyType: 'dynamic' },
+            scale: parsed.scale ?? { x: 1, y: 1, z: 1 },
+          });
+          loaded++;
+        }
+      }
+      setStatusMessage(
+        loaded > 0
+          ? `Loaded ${loaded} custom primitive(s) from ${saveDirectory}`
+          : `No .luprim.json files found in ${saveDirectory}`
+      );
+    } catch (err) {
+      setStatusMessage(`Folder scan failed: ${String(err)}`);
+    }
+  };
+
+  const handleSaveProject = async () => {
+    try {
+      const json = serializeProject();
+      const saved = await saveTextFile(
+        `${projectName}.lubench.json`,
+        json,
+        saveDirectory,
+        directSaveToFolder
+      );
+      setStatusMessage(`Saved project → ${saved}`);
+    } catch (err) {
+      setStatusMessage(`Project save failed: ${String(err)}`);
+    }
+  };
+
+  const handleLoadProjectFile = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file) return;
+    try {
+      loadProjectJson(await file.text());
+    } catch (err) {
+      setStatusMessage(`Failed to load project: ${String(err)}`);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={() => setSettingsOpen(false)}>
+      <div className="modal-window" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
+            <Settings size={16} /> LuBench Settings & Workspace
+          </div>
+          <button className="btn icon-only" onClick={() => setSettingsOpen(false)} title="Close">
+            <X size={15} />
+          </button>
+        </div>
+
+        <div className="modal-body">
+          <aside className="modal-sidebar">
+            <button
+              className={`btn ${section === 'general' ? 'primary' : ''}`}
+              style={{ justifyContent: 'flex-start' }}
+              onClick={() => setSection('general')}
+            >
+              <FolderOpen size={14} /> General & Save
+            </button>
+            <button
+              className={`btn ${section === 'mcp' ? 'primary' : ''}`}
+              style={{ justifyContent: 'flex-start' }}
+              onClick={() => setSection('mcp')}
+            >
+              <Server size={14} /> MCP Server
+              <span className={`status-dot ${mcpRunning ? 'on' : 'off'}`} style={{ marginLeft: 'auto' }} />
+            </button>
+            <button
+              className={`btn ${section === 'primitives' ? 'primary' : ''}`}
+              style={{ justifyContent: 'flex-start' }}
+              onClick={() => setSection('primitives')}
+            >
+              <Box size={14} /> Primitives ({customPrimitives.length})
+            </button>
+          </aside>
+
+          <section className="modal-content">
+            {section === 'general' && (
+              <>
+                <div className="card">
+                  <div className="section-title" style={{ margin: 0 }}>
+                    Save & Export Folder
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                    Choose a folder on disk where exports (`.glb`, `.obj`, `.luasset.json`, `.luprim.json`, projects) are written directly in Tauri desktop mode.
+                  </div>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <input
+                      type="text"
+                      placeholder="e.g. E:\PRJCT\LuminaAssets"
+                      value={saveDirectory}
+                      onChange={(e) => setSaveDirectory(e.target.value)}
+                    />
+                    <button className="btn primary" style={{ flexShrink: 0 }} onClick={handleBrowseFolder}>
+                      <FolderOpen size={13} /> Browse
+                    </button>
+                  </div>
+                  <div className="field-row">
+                    <label>Write directly to Save Folder (skip download prompt)</label>
+                    <input
+                      type="checkbox"
+                      checked={directSaveToFolder}
+                      onChange={(e) => setDirectSaveToFolder(e.target.checked)}
+                    />
+                  </div>
+                </div>
+
+                <div className="card">
+                  <div className="section-title" style={{ margin: 0 }}>
+                    Project Workspace (`.lubench.json`)
+                  </div>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button className="btn primary" onClick={handleSaveProject}>
+                      <Save size={13} /> Save Full Project
+                    </button>
+                    <button className="btn" onClick={() => projectFileRef.current?.click()}>
+                      <Upload size={13} /> Load Project
+                    </button>
+                    <input
+                      ref={projectFileRef}
+                      type="file"
+                      accept=".json,.lubench.json"
+                      style={{ display: 'none' }}
+                      onChange={(e) => {
+                        handleLoadProjectFile(e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div className="card">
+                  <div className="section-title" style={{ margin: 0 }}>
+                    Editor Preferences
+                  </div>
+                  <div className="field-row">
+                    <label>UI Theme</label>
+                    <select
+                      style={{ width: 140 }}
+                      value={theme}
+                      onChange={(e) => setTheme(e.target.value as 'dark' | 'light')}
+                    >
+                      <option value="dark">Dark Studio</option>
+                      <option value="light">Light Studio</option>
+                    </select>
+                  </div>
+                  <div className="field-row">
+                    <label>X-Ray Mode (show/pick back vertices & edges)</label>
+                    <input type="checkbox" checked={xrayMode} onChange={toggleXrayMode} />
+                  </div>
+                  <div className="field-row">
+                    <label>Default Fly Speed ({defaultFlySpeed.toFixed(1)} u/s)</label>
+                    <input
+                      type="range"
+                      min={1}
+                      max={25}
+                      step={0.5}
+                      value={defaultFlySpeed}
+                      onChange={(e) => setDefaultFlySpeed(Number(e.target.value))}
+                    />
+                  </div>
+                </div>
+              </>
+            )}
+
+            {section === 'mcp' && (
+              <>
+                <div className="card">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <span className={`status-dot ${mcpRunning ? 'on' : 'off'}`} />
+                      <strong>LuBench Local MCP Server</strong>
+                    </div>
+                    <span className="badge-pill">{mcpRunning ? 'RUNNING' : 'STOPPED'}</span>
+                  </div>
+
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                    Allows AI agents (Antigravity, Claude, Cursor) to inspect the active 3D scene, add primitives, change lighting, and join meshes over local JSON-RPC HTTP.
+                  </div>
+
+                  <div className="field-row">
+                    <label>Local Port (127.0.0.1)</label>
+                    <input
+                      type="number"
+                      style={{ width: 110 }}
+                      disabled={mcpRunning}
+                      value={mcpPort}
+                      onChange={(e) => setMcpPort(Number(e.target.value) || 47821)}
+                    />
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      className={`btn ${mcpRunning ? 'danger' : 'primary'}`}
+                      onClick={handleToggleMcp}
+                    >
+                      {mcpRunning ? <Square size={13} /> : <Play size={13} />}
+                      {mcpRunning ? 'Stop MCP Server' : 'Start MCP Server'}
+                    </button>
+                  </div>
+
+                  {mcpError && (
+                    <div style={{ fontSize: 12, color: 'var(--accent-danger)' }}>{mcpError}</div>
+                  )}
+                </div>
+
+                <div className="card">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span className="section-title" style={{ margin: 0 }}>
+                      Client MCP Config JSON
+                    </span>
+                    <button className="btn sm" onClick={copyMcpConfig}>
+                      {copiedConfig ? <Check size={12} /> : <Copy size={12} />}
+                      {copiedConfig ? 'Copied' : 'Copy JSON'}
+                    </button>
+                  </div>
+                  <textarea
+                    className="code-editor"
+                    readOnly
+                    value={mcpConfigSnippet}
+                    style={{ minHeight: 120 }}
+                  />
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    Exposed MCP tools: <code>get_scene_info</code>, <code>add_primitive</code>,{' '}
+                    <code>set_lighting</code>, <code>join_selected_objects</code>.
+                  </div>
+                </div>
+              </>
+            )}
+
+            {section === 'primitives' && (
+              <>
+                <div className="card">
+                  <div className="section-title" style={{ margin: 0 }}>
+                    Save / Load Custom Primitives (`.luprim.json`)
+                  </div>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <input
+                      type="text"
+                      placeholder={selectedObj ? `Save "${selectedObj.name}" as...` : 'Select an object first'}
+                      value={primName}
+                      onChange={(e) => setPrimName(e.target.value)}
+                    />
+                    <button
+                      className="btn primary"
+                      style={{ flexShrink: 0 }}
+                      disabled={!selectedObj}
+                      onClick={handleSaveSelectedPrimitive}
+                    >
+                      <Save size={13} /> Save Selected
+                    </button>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button className="btn sm" onClick={() => primFileRef.current?.click()}>
+                      <Upload size={12} /> Load .luprim.json File
+                    </button>
+                    {isTauriRuntime() && (
+                      <button className="btn sm" onClick={handleScanFolderPrimitives}>
+                        <FolderOpen size={12} /> Load All From Save Folder
+                      </button>
+                    )}
+                    <input
+                      ref={primFileRef}
+                      type="file"
+                      accept=".json,.luprim.json"
+                      multiple
+                      style={{ display: 'none' }}
+                      onChange={(e) => {
+                        handleLoadPrimitiveFiles(e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div className="card">
+                  <div className="section-title" style={{ margin: 0 }}>
+                    Loaded Custom Primitives ({customPrimitives.length})
+                  </div>
+                  {customPrimitives.length === 0 ? (
+                    <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                      No custom primitives loaded yet. Select any edited 3D object and click "Save Selected", or load a `.luprim.json` file.
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {customPrimitives.map((prim) => (
+                        <div key={prim.id} className="stat-card" style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <div>
+                            <strong style={{ fontSize: 12 }}>{prim.name}</strong>
+                            <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                              {Math.floor(prim.mesh.positions.length / 9)} triangles
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', gap: 5 }}>
+                            <button
+                              className="btn sm primary"
+                              onClick={() => {
+                                spawnCustomPrimitive(prim.id);
+                                setSettingsOpen(false);
+                              }}
+                            >
+                              <Plus size={12} /> Spawn
+                            </button>
+                            <button
+                              className="btn sm"
+                              title="Export .luprim.json"
+                              onClick={() => handleExportPrimitiveFile(prim)}
+                            >
+                              <Download size={12} />
+                            </button>
+                            <button
+                              className="btn sm danger"
+                              title="Unload from library"
+                              onClick={() => unloadCustomPrimitive(prim.id)}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+};

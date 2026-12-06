@@ -100,3 +100,4 @@ export async function importModelFile(file: File): Promise<ImportedMeshEntry[]> 
 
   throw new Error(`Unsupported 3D model format: .${ext} (supported: .glb, .gltf, .obj, .fbx)`);
 }
+

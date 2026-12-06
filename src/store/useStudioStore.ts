@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import * as THREE from 'three';
 import { SHADER_PRESETS } from '../utils/shaderPresets';
 import {
   deriveNormalAndRoughnessFromCanvas,
@@ -7,6 +8,8 @@ import {
 } from '../utils/proceduralTextures';
 import {
   createEditableMeshFromPrimitive,
+  joinEditableMeshes,
+  separateLooseParts,
   type EditableMeshData,
 } from '../utils/meshEditor';
 import {
@@ -14,6 +17,7 @@ import {
   type MeshModifier,
   type ModifierType,
 } from '../utils/modifiers';
+import { evaluateBooleanCSG } from '../utils/csg';
 import type { ImportedMeshEntry } from '../utils/importers';
 
 export type StudioTab = 'modeler' | 'textures' | 'shaders' | 'assets';
@@ -65,6 +69,16 @@ export interface SceneObject {
   collider: ObjectCollider;
 }
 
+export interface CustomPrimitiveAsset {
+  id: string;
+  name: string;
+  createdAt: string;
+  mesh: EditableMeshData;
+  material: ObjectMaterial;
+  collider: ObjectCollider;
+  scale: Vec3Tuple;
+}
+
 export interface TextureAsset {
   id: string;
   name: string;
@@ -107,6 +121,15 @@ interface StudioState {
   theme: StudioTheme;
   projectName: string;
 
+  // Settings & MCP
+  settingsOpen: boolean;
+  saveDirectory: string;
+  directSaveToFolder: boolean;
+  mcpPort: number;
+  mcpRunning: boolean;
+  xrayMode: boolean;
+  defaultFlySpeed: number;
+
   // Panel sizing & collapsing
   leftPanelWidth: number;
   rightPanelWidth: number;
@@ -118,6 +141,8 @@ interface StudioState {
   undoStack: HistoryEntry[];
   redoStack: HistoryEntry[];
   selectedObjectId: string | null;
+  selectedObjectIds: string[];
+  isolatedObjectId: string | null;
   editorMode: EditorMode;
   editSubMode: EditSubMode;
   transformMode: TransformMode;
@@ -153,6 +178,7 @@ interface StudioState {
   shadowsEnabled: boolean;
 
   // Libraries
+  customPrimitives: CustomPrimitiveAsset[];
   textures: TextureAsset[];
   activeTextureId: string;
   shaders: ShaderAsset[];
@@ -163,6 +189,14 @@ interface StudioState {
   setTheme: (theme: StudioTheme) => void;
   toggleTheme: () => void;
   setProjectName: (name: string) => void;
+
+  setSettingsOpen: (open: boolean) => void;
+  setSaveDirectory: (dir: string) => void;
+  setDirectSaveToFolder: (v: boolean) => void;
+  setMcpPort: (port: number) => void;
+  setMcpRunning: (running: boolean) => void;
+  toggleXrayMode: () => void;
+  setDefaultFlySpeed: (speed: number) => void;
 
   setLeftPanelWidth: (w: number) => void;
   setRightPanelWidth: (w: number) => void;
@@ -204,11 +238,14 @@ interface StudioState {
   undo: () => void;
   redo: () => void;
 
-  selectObject: (id: string | null) => void;
+  selectObject: (id: string | null, additive?: boolean) => void;
+  toggleIsolateObject: (id?: string | null) => void;
   addObject: (primitive: PrimitiveType) => void;
   importMeshes: (entries: ImportedMeshEntry[], sourceName: string) => void;
   duplicateObject: (id: string) => void;
   removeObject: (id: string) => void;
+  joinObjects: (ids: string[], useBooleanUnion?: boolean) => void;
+  separateSelectedObject: () => void;
   updateObject: (id: string, patch: Partial<SceneObject>) => void;
   updateObjectMesh: (
     id: string,
@@ -225,6 +262,16 @@ interface StudioState {
   setObjectSegments: (id: string, segments: number) => void;
   updateObjectMaterial: (id: string, patch: Partial<ObjectMaterial>) => void;
   updateObjectCollider: (id: string, patch: Partial<ObjectCollider>) => void;
+
+  // Custom Primitives Library (load / save / unload / spawn)
+  saveObjectAsPrimitive: (objectId: string, customName?: string) => CustomPrimitiveAsset | null;
+  loadCustomPrimitive: (asset: CustomPrimitiveAsset) => void;
+  unloadCustomPrimitive: (primitiveId: string) => void;
+  spawnCustomPrimitive: (primitiveId: string) => void;
+
+  // Full Project Save / Load
+  serializeProject: () => string;
+  loadProjectJson: (jsonText: string) => void;
 
   // Modifiers
   addModifier: (objectId: string, type: ModifierType) => void;
@@ -249,10 +296,30 @@ interface StudioState {
 let uidCounter = 10;
 const nextId = (prefix: string) => `${prefix}_${++uidCounter}`;
 
-function getInitialTheme(): StudioTheme {
-  if (typeof window === 'undefined') return 'dark';
-  const saved = window.localStorage.getItem('lubench_theme');
-  return saved === 'light' ? 'light' : 'dark';
+function readStorage(key: string, fallback: string): string {
+  if (typeof window === 'undefined') return fallback;
+  return window.localStorage.getItem(key) ?? fallback;
+}
+
+function readStoredPrimitives(): CustomPrimitiveAsset[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem('lubench_custom_primitives');
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistPrimitives(list: CustomPrimitiveAsset[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem('lubench_custom_primitives', JSON.stringify(list));
+  } catch {
+    // Ignore quota overflow for very large custom meshes
+  }
 }
 
 function applyThemeToDom(theme: StudioTheme) {
@@ -262,6 +329,20 @@ function applyThemeToDom(theme: StudioTheme) {
   if (typeof window !== 'undefined') {
     window.localStorage.setItem('lubench_theme', theme);
   }
+}
+
+function objectWorldMatrix(obj: SceneObject): THREE.Matrix4 {
+  const m = new THREE.Matrix4();
+  const pos = new THREE.Vector3(obj.position.x, obj.position.y, obj.position.z);
+  const quat = new THREE.Quaternion().setFromEuler(
+    new THREE.Euler(
+      THREE.MathUtils.degToRad(obj.rotation.x),
+      THREE.MathUtils.degToRad(obj.rotation.y),
+      THREE.MathUtils.degToRad(obj.rotation.z)
+    )
+  );
+  const scale = new THREE.Vector3(obj.scale.x, obj.scale.y, obj.scale.z);
+  return m.compose(pos, quat, scale);
 }
 
 function cloneObjectsSnapshot(objects: SceneObject[]): SceneObject[] {
@@ -305,7 +386,7 @@ function createSolidTextureDataUrl(color: string, size = 512) {
   return { albedoDataUrl: canvas.toDataURL('image/png'), ...derived };
 }
 
-const initialTheme = getInitialTheme();
+const initialTheme: StudioTheme = readStorage('lubench_theme', 'dark') === 'light' ? 'light' : 'dark';
 applyThemeToDom(initialTheme);
 
 const initialMaps = generateTextureMaps({
@@ -422,6 +503,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   theme: initialTheme,
   projectName: 'LuminaAsset_01',
 
+  settingsOpen: false,
+  saveDirectory: readStorage('lubench_save_dir', ''),
+  directSaveToFolder: readStorage('lubench_direct_save', 'true') === 'true',
+  mcpPort: Number(readStorage('lubench_mcp_port', '47821')) || 47821,
+  mcpRunning: false,
+  xrayMode: false,
+  defaultFlySpeed: Number(readStorage('lubench_fly_speed', '6')) || 6,
+
   leftPanelWidth: 265,
   rightPanelWidth: 310,
   leftPanelCollapsed: false,
@@ -431,13 +520,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   undoStack: [],
   redoStack: [],
   selectedObjectId: 'obj_1',
+  selectedObjectIds: ['obj_1'],
+  isolatedObjectId: null,
   editorMode: 'object',
   editSubMode: 'face',
   transformMode: 'translate',
   transformSpace: 'world',
   showGrid: true,
   showAxes: true,
-  statusMessage: 'Ready — Stage 1 Full 3D Modeler active',
+  statusMessage: 'Ready — LuBench v0.2.1 (Occlusion picking, Settings, MCP, Primitives, Join/Isolate)',
 
   selectedVertexKeys: [],
   selectedEdgeKeys: [],
@@ -461,6 +552,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   lightAngle: 45,
   shadowsEnabled: true,
 
+  customPrimitives: readStoredPrimitives(),
   textures: [initialTexture],
   activeTextureId: initialTexture.id,
   shaders: initialShaders,
@@ -478,6 +570,34 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
   setProjectName: (projectName) => set({ projectName }),
 
+  setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+  setSaveDirectory: (saveDirectory) => {
+    if (typeof window !== 'undefined') window.localStorage.setItem('lubench_save_dir', saveDirectory);
+    set({ saveDirectory, statusMessage: saveDirectory ? `Save folder: ${saveDirectory}` : 'Cleared save folder' });
+  },
+  setDirectSaveToFolder: (directSaveToFolder) => {
+    if (typeof window !== 'undefined') window.localStorage.setItem('lubench_direct_save', String(directSaveToFolder));
+    set({ directSaveToFolder });
+  },
+  setMcpPort: (mcpPort) => {
+    const port = Math.max(1024, Math.min(65535, Math.round(mcpPort)));
+    if (typeof window !== 'undefined') window.localStorage.setItem('lubench_mcp_port', String(port));
+    set({ mcpPort: port });
+  },
+  setMcpRunning: (mcpRunning) => set({ mcpRunning }),
+  toggleXrayMode: () =>
+    set((s) => ({
+      xrayMode: !s.xrayMode,
+      statusMessage: !s.xrayMode
+        ? 'X-Ray ON: showing & picking through backfaces'
+        : 'X-Ray OFF: showing only visible front vertices/edges',
+    })),
+  setDefaultFlySpeed: (defaultFlySpeed) => {
+    const clamped = Math.max(1, Math.min(30, defaultFlySpeed));
+    if (typeof window !== 'undefined') window.localStorage.setItem('lubench_fly_speed', String(clamped));
+    set({ defaultFlySpeed: clamped });
+  },
+
   setLeftPanelWidth: (w) => set({ leftPanelWidth: Math.max(0, Math.round(w)) }),
   setRightPanelWidth: (w) => set({ rightPanelWidth: Math.max(0, Math.round(w)) }),
   toggleLeftPanel: () => set((s) => ({ leftPanelCollapsed: !s.leftPanelCollapsed })),
@@ -489,10 +609,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       boxSelectActive: false,
       statusMessage:
         editorMode === 'edit'
-          ? 'Edit Mode: Vertex / Edge / Face selection • Box Select [B] • Loop Select [Alt+Click]'
+          ? 'Edit Mode: visible-only Vertex/Edge/Face picking • Box Select [B] • Loop [Alt+Click]'
           : editorMode === 'paint'
             ? '3D Paint Mode: drag LMB on mesh to paint on selected face'
-            : 'Object Mode: Move [G], Rotate [R], Scale [S] • Fly [RMB+WASD]',
+            : 'Object Mode: Move [G], Rotate [R], Scale [S] • Isolate [/] • Join [Ctrl+J]',
     }),
 
   setEditSubMode: (editSubMode) =>
@@ -521,7 +641,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set({
       boxSelectActive,
       statusMessage: boxSelectActive
-        ? 'Box Select [B]: drag a marquee rectangle to select elements'
+        ? 'Box Select [B]: drag a marquee rectangle to select visible elements'
         : 'Box Select off',
     }),
 
@@ -600,12 +720,53 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       };
     }),
 
-  selectObject: (selectedObjectId) =>
-    set({
-      selectedObjectId,
-      selectedVertexKeys: [],
-      selectedEdgeKeys: [],
-      selectedFaceIndices: [],
+  selectObject: (id, additive = false) =>
+    set((s) => {
+      if (!id) {
+        return {
+          selectedObjectId: null,
+          selectedObjectIds: [],
+          selectedVertexKeys: [],
+          selectedEdgeKeys: [],
+          selectedFaceIndices: [],
+        };
+      }
+      if (additive) {
+        const exists = s.selectedObjectIds.includes(id);
+        const nextIds = exists
+          ? s.selectedObjectIds.filter((x) => x !== id)
+          : [...s.selectedObjectIds, id];
+        const nextActive = nextIds.includes(id) ? id : (nextIds[nextIds.length - 1] ?? null);
+        return {
+          selectedObjectId: nextActive,
+          selectedObjectIds: nextIds,
+          selectedVertexKeys: [],
+          selectedEdgeKeys: [],
+          selectedFaceIndices: [],
+        };
+      }
+      return {
+        selectedObjectId: id,
+        selectedObjectIds: [id],
+        selectedVertexKeys: [],
+        selectedEdgeKeys: [],
+        selectedFaceIndices: [],
+      };
+    }),
+
+  toggleIsolateObject: (id) =>
+    set((s) => {
+      const target = id !== undefined ? id : s.selectedObjectId;
+      if (!target || s.isolatedObjectId === target) {
+        return { isolatedObjectId: null, statusMessage: 'Exited Isolate Mode (showing all objects)' };
+      }
+      const obj = s.objects.find((o) => o.id === target);
+      return {
+        isolatedObjectId: target,
+        selectedObjectId: target,
+        selectedObjectIds: [target],
+        statusMessage: `Isolated "${obj?.name ?? target}" — press [/] to exit`,
+      };
     }),
 
   addObject: (primitive) => {
@@ -645,6 +806,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set((s) => ({
       objects: [...s.objects, newObj],
       selectedObjectId: id,
+      selectedObjectIds: [id],
+      isolatedObjectId: null,
       selectedVertexKeys: [],
       selectedEdgeKeys: [],
       selectedFaceIndices: [],
@@ -685,6 +848,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set((s) => ({
       objects: [...s.objects, ...created],
       selectedObjectId: created[0].id,
+      selectedObjectIds: created.map((c) => c.id),
+      isolatedObjectId: null,
       selectedVertexKeys: [],
       selectedEdgeKeys: [],
       selectedFaceIndices: [],
@@ -714,6 +879,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set((s) => ({
       objects: [...s.objects, copy],
       selectedObjectId: copyId,
+      selectedObjectIds: [copyId],
       selectedVertexKeys: [],
       selectedEdgeKeys: [],
       selectedFaceIndices: [],
@@ -730,12 +896,108 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       return {
         objects: next,
         selectedObjectId,
+        selectedObjectIds: selectedObjectId ? [selectedObjectId] : [],
+        isolatedObjectId: s.isolatedObjectId === id ? null : s.isolatedObjectId,
         selectedVertexKeys: [],
         selectedEdgeKeys: [],
         selectedFaceIndices: [],
         statusMessage: 'Object removed',
       };
     });
+  },
+
+  // --- Join / Weld multiple objects into one single editable mesh ---
+  joinObjects: (ids, useBooleanUnion = false) => {
+    const st = get();
+    const uniqueIds = Array.from(new Set(ids)).filter((id) => st.objects.some((o) => o.id === id));
+    if (uniqueIds.length < 2) {
+      set({ statusMessage: 'Select at least 2 objects (Ctrl+Click in Outliner) to join' });
+      return;
+    }
+
+    const hostId = uniqueIds.includes(st.selectedObjectId ?? '')
+      ? (st.selectedObjectId as string)
+      : uniqueIds[0];
+    const host = st.objects.find((o) => o.id === hostId)!;
+    const others = uniqueIds
+      .filter((id) => id !== hostId)
+      .map((id) => st.objects.find((o) => o.id === id)!)
+      .filter(Boolean);
+
+    get().pushUndoSnapshot(useBooleanUnion ? 'Boolean Union Weld' : 'Join objects');
+
+    const hostInv = objectWorldMatrix(host).invert();
+    let mergedMesh = evaluateModifierStack(host, st.objects);
+
+    if (useBooleanUnion) {
+      for (const other of others) {
+        const otherMesh = evaluateModifierStack(other, st.objects);
+        const rel = hostInv.clone().multiply(objectWorldMatrix(other));
+        mergedMesh = evaluateBooleanCSG(mergedMesh, otherMesh, 'union', rel);
+      }
+    } else {
+      const parts: Array<{ mesh: EditableMeshData; relativeMatrix?: THREE.Matrix4 }> = [
+        { mesh: mergedMesh },
+      ];
+      for (const other of others) {
+        parts.push({
+          mesh: evaluateModifierStack(other, st.objects),
+          relativeMatrix: hostInv.clone().multiply(objectWorldMatrix(other)),
+        });
+      }
+      mergedMesh = joinEditableMeshes(parts);
+    }
+
+    const removeSet = new Set(others.map((o) => o.id));
+    set((s) => ({
+      objects: s.objects
+        .filter((o) => !removeSet.has(o.id))
+        .map((o) => (o.id === hostId ? { ...o, customMesh: mergedMesh, modifiers: [] } : o)),
+      selectedObjectId: hostId,
+      selectedObjectIds: [hostId],
+      isolatedObjectId: null,
+      selectedVertexKeys: [],
+      selectedEdgeKeys: [],
+      selectedFaceIndices: [],
+      statusMessage: `${useBooleanUnion ? 'Welded (CSG Union)' : 'Joined'} ${uniqueIds.length} objects into "${host.name}" (${Math.floor(mergedMesh.positions.length / 9)} tris)`,
+    }));
+  },
+
+  separateSelectedObject: () => {
+    const st = get();
+    const host = st.objects.find((o) => o.id === st.selectedObjectId);
+    if (!host) return;
+    const evaluated = evaluateModifierStack(host, st.objects);
+    const parts = separateLooseParts(evaluated);
+    if (parts.length <= 1) {
+      set({ statusMessage: `"${host.name}" is already a single connected mesh` });
+      return;
+    }
+
+    get().pushUndoSnapshot(`Separate ${host.name}`);
+    const newObjs: SceneObject[] = parts.map((mesh, idx) => ({
+      ...host,
+      id: idx === 0 ? host.id : nextId('obj'),
+      name: `${host.name}_Part${idx + 1}`,
+      customMesh: mesh,
+      modifiers: [],
+      position: { ...host.position },
+      rotation: { ...host.rotation },
+      scale: { ...host.scale },
+      material: { ...host.material },
+      collider: { ...host.collider },
+    }));
+
+    set((s) => ({
+      objects: s.objects.flatMap((o) => (o.id === host.id ? newObjs : [o])),
+      selectedObjectId: newObjs[0].id,
+      selectedObjectIds: newObjs.map((o) => o.id),
+      isolatedObjectId: null,
+      selectedVertexKeys: [],
+      selectedEdgeKeys: [],
+      selectedFaceIndices: [],
+      statusMessage: `Separated "${host.name}" into ${newObjs.length} objects`,
+    }));
   },
 
   updateObject: (id, patch) =>
@@ -786,6 +1048,129 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         o.id === id ? { ...o, collider: { ...o.collider, ...patch } } : o
       ),
     })),
+
+  // --- Custom Primitives Library ---
+  saveObjectAsPrimitive: (objectId, customName) => {
+    const st = get();
+    const obj = st.objects.find((o) => o.id === objectId);
+    if (!obj) return null;
+    const baked = evaluateModifierStack(obj, st.objects);
+    const asset: CustomPrimitiveAsset = {
+      id: nextId('prim'),
+      name: customName?.trim() || obj.name,
+      createdAt: new Date().toISOString(),
+      mesh: { positions: [...baked.positions], uvs: [...baked.uvs] },
+      material: { ...obj.material },
+      collider: { ...obj.collider },
+      scale: { ...obj.scale },
+    };
+    const nextList = [...st.customPrimitives, asset];
+    persistPrimitives(nextList);
+    set({
+      customPrimitives: nextList,
+      statusMessage: `Saved "${asset.name}" to Custom Primitives library`,
+    });
+    return asset;
+  },
+
+  loadCustomPrimitive: (asset) => {
+    const st = get();
+    const normalized: CustomPrimitiveAsset = {
+      ...asset,
+      id: nextId('prim'),
+    };
+    const nextList = [...st.customPrimitives, normalized];
+    persistPrimitives(nextList);
+    set({
+      customPrimitives: nextList,
+      statusMessage: `Loaded custom primitive "${normalized.name}"`,
+    });
+  },
+
+  unloadCustomPrimitive: (primitiveId) => {
+    const nextList = get().customPrimitives.filter((p) => p.id !== primitiveId);
+    persistPrimitives(nextList);
+    set({
+      customPrimitives: nextList,
+      statusMessage: 'Unloaded custom primitive from library',
+    });
+  },
+
+  spawnCustomPrimitive: (primitiveId) => {
+    const asset = get().customPrimitives.find((p) => p.id === primitiveId);
+    if (!asset) return;
+    get().pushUndoSnapshot(`Spawn ${asset.name}`);
+    const id = nextId('obj');
+    const newObj: SceneObject = {
+      id,
+      name: asset.name,
+      primitive: 'box',
+      segments: 1,
+      customMesh: { positions: [...asset.mesh.positions], uvs: [...asset.mesh.uvs] },
+      modifiers: [],
+      visible: true,
+      position: { x: 0, y: 1, z: 0 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { ...asset.scale },
+      material: { ...asset.material },
+      collider: { ...asset.collider },
+    };
+    set((s) => ({
+      objects: [...s.objects, newObj],
+      selectedObjectId: id,
+      selectedObjectIds: [id],
+      isolatedObjectId: null,
+      statusMessage: `Spawned custom primitive "${asset.name}"`,
+    }));
+  },
+
+  serializeProject: () => {
+    const st = get();
+    return JSON.stringify(
+      {
+        format: 'lubench-project',
+        version: '0.2.1',
+        projectName: st.projectName,
+        objects: st.objects,
+        textures: st.textures,
+        shaders: st.shaders,
+        customPrimitives: st.customPrimitives,
+      },
+      null,
+      2
+    );
+  },
+
+  loadProjectJson: (jsonText) => {
+    const parsed = JSON.parse(jsonText);
+    if (!Array.isArray(parsed.objects)) {
+      throw new Error('Invalid .lubench.json file (missing objects array)');
+    }
+    get().pushUndoSnapshot('Load project');
+    const loadedObjects: SceneObject[] = parsed.objects.map((o: SceneObject) => ({
+      ...o,
+      modifiers: Array.isArray(o.modifiers) ? o.modifiers : [],
+    }));
+    const loadedTextures: TextureAsset[] = Array.isArray(parsed.textures)
+      ? parsed.textures
+      : get().textures;
+    const loadedShaders: ShaderAsset[] = Array.isArray(parsed.shaders)
+      ? parsed.shaders
+      : get().shaders;
+    set({
+      projectName: typeof parsed.projectName === 'string' ? parsed.projectName : 'LoadedProject',
+      objects: loadedObjects,
+      textures: loadedTextures,
+      shaders: loadedShaders,
+      selectedObjectId: loadedObjects[0]?.id ?? null,
+      selectedObjectIds: loadedObjects[0] ? [loadedObjects[0].id] : [],
+      isolatedObjectId: null,
+      selectedVertexKeys: [],
+      selectedEdgeKeys: [],
+      selectedFaceIndices: [],
+      statusMessage: `Loaded project "${parsed.projectName ?? 'Project'}" (${loadedObjects.length} objects)`,
+    });
+  },
 
   // --- Non-destructive Modifier Stack ---
   addModifier: (objectId, type) => {
@@ -873,7 +1258,6 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (modIndex === -1) return;
 
     get().pushUndoSnapshot(`Apply ${obj.modifiers[modIndex].type} modifier`);
-    // Bake up through the chosen modifier into base customMesh
     const partialHost: SceneObject = {
       ...obj,
       modifiers: obj.modifiers.slice(0, modIndex + 1),

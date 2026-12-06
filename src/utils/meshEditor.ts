@@ -794,15 +794,16 @@ export function getSelectionCentroid(
 
 /**
  * Translates all vertices matching `vertexKeys` by `delta` (in mesh local space)
- * and returns the updated mesh plus the remapped vertex keys.
+ * and returns the updated mesh plus remapped vertex keys AND remapped edge keys.
  */
 export function translateVertices(
   data: EditableMeshData,
   vertexKeys: Set<string>,
-  delta: THREE.Vector3
+  delta: THREE.Vector3,
+  selectedEdgeKeys: string[] = []
 ): { mesh: EditableMeshData; nextVertexKeys: string[]; nextEdgeKeys: string[] } {
   if (vertexKeys.size === 0) {
-    return { mesh: data, nextVertexKeys: Array.from(vertexKeys), nextEdgeKeys: [] };
+    return { mesh: data, nextVertexKeys: Array.from(vertexKeys), nextEdgeKeys: selectedEdgeKeys };
   }
 
   const nextPos = [...data.positions];
@@ -821,10 +822,24 @@ export function translateVertices(
   }
 
   const nextVertexKeys = Array.from(new Set(Array.from(vertexKeys).map((k) => remap.get(k) ?? k)));
+  const nextEdgeKeys = Array.from(
+    new Set(
+      selectedEdgeKeys
+        .map((ek) => {
+          const [ka, kb] = ek.split('|');
+          if (!ka || !kb) return ek;
+          const na = remap.get(ka) ?? ka;
+          const nb = remap.get(kb) ?? kb;
+          return edgeKey(na, nb);
+        })
+        .filter(Boolean)
+    )
+  );
+
   return {
     mesh: { positions: nextPos, uvs: [...data.uvs] },
     nextVertexKeys,
-    nextEdgeKeys: [],
+    nextEdgeKeys,
   };
 }
 
@@ -972,5 +987,114 @@ export function loopCutAtEdge(data: EditableMeshData, edgeKeyStr: string): Edita
   if (dir.lengthSq() < 1e-8) return data;
   const mid = edge.a.clone().add(edge.b).multiplyScalar(0.5);
   return sliceMeshByArbitraryPlane(data, dir.normalize(), mid);
+}
+
+/**
+ * Joins multiple meshes into a single EditableMeshData in the active host's local space.
+ */
+export function joinEditableMeshes(
+  parts: Array<{ mesh: EditableMeshData; relativeMatrix?: THREE.Matrix4 }>
+): EditableMeshData {
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const va = new THREE.Vector3();
+  const vb = new THREE.Vector3();
+  const vc = new THREE.Vector3();
+
+  for (const part of parts) {
+    const { mesh, relativeMatrix } = part;
+    const triCount = Math.floor(mesh.positions.length / 9);
+    const flipWinding = relativeMatrix ? relativeMatrix.determinant() < 0 : false;
+
+    for (let i = 0; i < triCount; i++) {
+      const bp = i * 9;
+      const bu = i * 6;
+      va.set(mesh.positions[bp], mesh.positions[bp + 1], mesh.positions[bp + 2]);
+      vb.set(mesh.positions[bp + 3], mesh.positions[bp + 4], mesh.positions[bp + 5]);
+      vc.set(mesh.positions[bp + 6], mesh.positions[bp + 7], mesh.positions[bp + 8]);
+      if (relativeMatrix) {
+        va.applyMatrix4(relativeMatrix);
+        vb.applyMatrix4(relativeMatrix);
+        vc.applyMatrix4(relativeMatrix);
+      }
+
+      if (flipWinding) {
+        positions.push(va.x, va.y, va.z, vc.x, vc.y, vc.z, vb.x, vb.y, vb.z);
+        uvs.push(
+          mesh.uvs[bu], mesh.uvs[bu + 1],
+          mesh.uvs[bu + 4], mesh.uvs[bu + 5],
+          mesh.uvs[bu + 2], mesh.uvs[bu + 3]
+        );
+      } else {
+        positions.push(va.x, va.y, va.z, vb.x, vb.y, vb.z, vc.x, vc.y, vc.z);
+        uvs.push(
+          mesh.uvs[bu], mesh.uvs[bu + 1],
+          mesh.uvs[bu + 2], mesh.uvs[bu + 3],
+          mesh.uvs[bu + 4], mesh.uvs[bu + 5]
+        );
+      }
+    }
+  }
+
+  return { positions, uvs };
+}
+
+/**
+ * Separates disconnected mesh shells (connected components sharing vertex positions)
+ * into individual EditableMeshData items.
+ */
+export function separateLooseParts(data: EditableMeshData): EditableMeshData[] {
+  const triCount = Math.floor(data.positions.length / 9);
+  if (triCount === 0) return [];
+
+  const vertToTris = new Map<string, number[]>();
+  const triVertKeys: [string, string, string][] = [];
+
+  for (let i = 0; i < triCount; i++) {
+    const [a, b, c] = getTriVerts(data, i);
+    const keys: [string, string, string] = [posKey(a), posKey(b), posKey(c)];
+    triVertKeys.push(keys);
+    for (const k of keys) {
+      let arr = vertToTris.get(k);
+      if (!arr) {
+        arr = [];
+        vertToTris.set(k, arr);
+      }
+      arr.push(i);
+    }
+  }
+
+  const visited = new Uint8Array(triCount);
+  const parts: EditableMeshData[] = [];
+
+  for (let seed = 0; seed < triCount; seed++) {
+    if (visited[seed]) continue;
+    const queue = [seed];
+    visited[seed] = 1;
+    const positions: number[] = [];
+    const uvs: number[] = [];
+
+    while (queue.length > 0) {
+      const cur = queue.pop()!;
+      const bp = cur * 9;
+      const bu = cur * 6;
+      for (let k = 0; k < 9; k++) positions.push(data.positions[bp + k]);
+      for (let k = 0; k < 6; k++) uvs.push(data.uvs[bu + k]);
+
+      for (const vk of triVertKeys[cur]) {
+        const neighbors = vertToTris.get(vk) ?? [];
+        for (const nIdx of neighbors) {
+          if (!visited[nIdx]) {
+            visited[nIdx] = 1;
+            queue.push(nIdx);
+          }
+        }
+      }
+    }
+
+    parts.push({ positions, uvs });
+  }
+
+  return parts;
 }
 
