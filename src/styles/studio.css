@@ -76,7 +76,9 @@
   border-radius: 99px;
 }
 
-html, body, #root {
+html,
+body,
+#root {
   margin: 0;
   padding: 0;
   width: 100%;
@@ -101,7 +103,7 @@ html, body, #root {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 14px;
+  padding: 12px 14px;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
   gap: 12px;
