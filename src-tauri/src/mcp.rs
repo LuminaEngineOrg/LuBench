@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::thread;
@@ -20,6 +23,8 @@ pub struct McpState {
     pub running: Arc<AtomicBool>,
     pub port: Arc<Mutex<u16>>,
     pub scene_snapshot: Arc<Mutex<serde_json::Value>>,
+    pub capture_counter: Arc<AtomicU64>,
+    pub pending_captures: Arc<Mutex<HashMap<u64, Option<String>>>>,
 }
 
 impl Default for McpState {
@@ -33,6 +38,8 @@ impl Default for McpState {
                 "textures": [],
                 "shaders": []
             }))),
+            capture_counter: Arc::new(AtomicU64::new(1)),
+            pending_captures: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -146,6 +153,32 @@ fn mcp_tools_list() -> serde_json::Value {
                 "properties": {
                     "showMenu": { "type": "boolean" }
                 }
+            }
+        },
+        {
+            "name": "set_camera",
+            "description": "Moves the 3D viewport camera to a specific position and look-at target.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "position": { "type": "array", "items": { "type": "number" } },
+                    "target": { "type": "array", "items": { "type": "number" } }
+                },
+                "required": ["position", "target"]
+            }
+        },
+        {
+            "name": "capture_viewport",
+            "description": "Renders the 3D viewport from an optional camera position/target and saves a PNG screenshot to savePath.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "savePath": { "type": "string" },
+                    "position": { "type": "array", "items": { "type": "number" } },
+                    "target": { "type": "array", "items": { "type": "number" } },
+                    "hideObjects": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["savePath"]
             }
         }
     ])
@@ -263,13 +296,87 @@ fn handle_client(stream: TcpStream, state: &McpState, app: &AppHandle) {
                         }
                     })
                 }
+                "capture_viewport" => {
+                    let req_id = state.capture_counter.fetch_add(1, Ordering::SeqCst);
+                    let save_path = args
+                        .get("savePath")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("viewport.png")
+                        .to_string();
+
+                    {
+                        let mut map = state.pending_captures.lock().unwrap();
+                        map.insert(req_id, None);
+                    }
+
+                    let mut emit_args = args.clone();
+                    if let Some(obj) = emit_args.as_object_mut() {
+                        obj.insert("requestId".to_string(), serde_json::json!(req_id));
+                    }
+
+                    let _ = app.emit(
+                        "mcp-command",
+                        serde_json::json!({ "tool": "capture_viewport", "arguments": emit_args }),
+                    );
+
+                    // Wait up to 6 seconds for WebView to render and submit PNG bytes
+                    let mut captured_b64: Option<String> = None;
+                    for _ in 0..120 {
+                        thread::sleep(std::time::Duration::from_millis(50));
+                        let mut map = state.pending_captures.lock().unwrap();
+                        if let Some(Some(data)) = map.get(&req_id) {
+                            captured_b64 = Some(data.clone());
+                            map.remove(&req_id);
+                            break;
+                        }
+                    }
+
+                    if let Some(b64) = captured_b64 {
+                        match decode_base64(&b64) {
+                            Ok(bytes) => {
+                                let target = PathBuf::from(&save_path);
+                                if let Some(parent) = target.parent() {
+                                    let _ = fs::create_dir_all(parent);
+                                }
+                                match fs::write(&target, bytes) {
+                                    Ok(_) => serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "content": [{ "type": "text", "text": format!("Saved viewport capture to {save_path}") }]
+                                        }
+                                    }),
+                                    Err(e) => serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32000, "message": format!("Write failed: {e}") }
+                                    }),
+                                }
+                            }
+                            Err(e) => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32000, "message": format!("Base64 decode failed: {e}") }
+                            }),
+                        }
+                    } else {
+                        let mut map = state.pending_captures.lock().unwrap();
+                        map.remove(&req_id);
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "Timed out waiting for viewport capture from LuBench UI" }
+                        })
+                    }
+                }
                 "clear_scene"
                 | "create_mesh_object"
                 | "add_primitive"
                 | "set_lighting"
                 | "join_selected_objects"
                 | "save_project"
-                | "open_workspace" => {
+                | "open_workspace"
+                | "set_camera" => {
                     let _ = app.emit(
                         "mcp-command",
                         serde_json::json!({ "tool": tool_name, "arguments": args }),
@@ -349,4 +456,34 @@ pub fn stop_server(state: &McpState) -> McpStatus {
         port,
         endpoint: format!("http://127.0.0.1:{port}/mcp"),
     }
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let cleaned = input
+        .split(',')
+        .last()
+        .unwrap_or(input)
+        .trim();
+    let mut out = Vec::with_capacity(cleaned.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+
+    for b in cleaned.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' => continue,
+            _ => return Err("Invalid base64 byte".to_string()),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
 }

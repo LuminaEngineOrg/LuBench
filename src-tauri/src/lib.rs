@@ -114,6 +114,14 @@ fn sync_mcp_scene_state(state: State<'_, McpState>, snapshot: serde_json::Value)
     *state.scene_snapshot.lock().unwrap() = snapshot;
 }
 
+#[tauri::command]
+fn submit_mcp_capture(state: State<'_, McpState>, request_id: u64, data_url: String) {
+    let mut map = state.pending_captures.lock().unwrap();
+    if let Some(slot) = map.get_mut(&request_id) {
+        *slot = Some(data_url);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mcp_state = McpState::default();
@@ -135,7 +143,8 @@ pub fn run() {
             get_mcp_status,
             start_mcp_server,
             stop_mcp_server,
-            sync_mcp_scene_state
+            sync_mcp_scene_state,
+            submit_mcp_capture
         ])
         .run(tauri::generate_context!())
         .expect("error while running LuBench Tauri application");

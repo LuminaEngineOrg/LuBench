@@ -25,7 +25,12 @@ import { ShaderWorkspace } from './modules/shaders/ShaderWorkspace';
 import { AssetHubWorkspace } from './modules/assets/AssetHubWorkspace';
 import { SettingsModal } from './components/SettingsModal';
 import { MainMenu } from './components/MainMenu';
-import { getMcpStatus, listenMcpCommands, syncMcpSceneState } from './utils/tauriBridge';
+import {
+  getMcpStatus,
+  listenMcpCommands,
+  submitMcpCapture,
+  syncMcpSceneState,
+} from './utils/tauriBridge';
 import { saveTextFile } from './utils/exporters';
 
 const TABS: { id: StudioTab; label: string; icon: React.ReactNode }[] = [
@@ -160,6 +165,40 @@ export const App: React.FC = () => {
         }
       } else if (tool === 'open_workspace') {
         st.setShowMainMenu(Boolean(args.showMenu));
+      } else if (tool === 'set_camera') {
+        const ctrl = (window as unknown as Record<string, unknown>).__lubenchViewport as
+          | {
+              setCamera: (pos: number[], target: number[]) => void;
+              capture: (opts: {
+                position?: number[];
+                target?: number[];
+                hideObjects?: string[];
+              }) => string;
+            }
+          | undefined;
+        if (ctrl && Array.isArray(args.position) && Array.isArray(args.target)) {
+          ctrl.setCamera(args.position as number[], args.target as number[]);
+        }
+      } else if (tool === 'capture_viewport') {
+        const reqId = typeof args.requestId === 'number' ? args.requestId : 0;
+        const ctrl = (window as unknown as Record<string, unknown>).__lubenchViewport as
+          | {
+              setCamera: (pos: number[], target: number[]) => void;
+              capture: (opts: {
+                position?: number[];
+                target?: number[];
+                hideObjects?: string[];
+              }) => string;
+            }
+          | undefined;
+        if (ctrl && reqId > 0) {
+          const dataUrl = ctrl.capture({
+            position: Array.isArray(args.position) ? (args.position as number[]) : undefined,
+            target: Array.isArray(args.target) ? (args.target as number[]) : undefined,
+            hideObjects: Array.isArray(args.hideObjects) ? (args.hideObjects as string[]) : undefined,
+          });
+          submitMcpCapture(reqId, dataUrl).catch(() => {});
+        }
       }
     })
       .then((fn) => {

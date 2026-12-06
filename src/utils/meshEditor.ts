@@ -69,7 +69,73 @@ export function editableMeshToGeometry(data: EditableMeshData): THREE.BufferGeom
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(data.positions, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(data.uvs, 2));
-  geo.computeVertexNormals();
+
+  // Compute smooth crease-aware vertex normals (averages coincident vertices within ~50 deg crease angle)
+  const triCount = Math.floor(data.positions.length / 9);
+  const faceNormals: THREE.Vector3[] = new Array(triCount);
+  const vertToFaces = new Map<string, number[]>();
+
+  const va = new THREE.Vector3();
+  const vb = new THREE.Vector3();
+  const vc = new THREE.Vector3();
+  const ab = new THREE.Vector3();
+  const ac = new THREE.Vector3();
+
+  for (let i = 0; i < triCount; i++) {
+    const b = i * 9;
+    va.set(data.positions[b], data.positions[b + 1], data.positions[b + 2]);
+    vb.set(data.positions[b + 3], data.positions[b + 4], data.positions[b + 5]);
+    vc.set(data.positions[b + 6], data.positions[b + 7], data.positions[b + 8]);
+
+    ab.subVectors(vb, va);
+    ac.subVectors(vc, va);
+    const fn = new THREE.Vector3().crossVectors(ab, ac);
+    if (fn.lengthSq() > 1e-12) fn.normalize();
+    else fn.set(0, 1, 0);
+    faceNormals[i] = fn;
+
+    for (let k = 0; k < 3; k++) {
+      const idx = b + k * 3;
+      const key = `${Math.round(data.positions[idx] * 2000)},${Math.round(data.positions[idx + 1] * 2000)},${Math.round(data.positions[idx + 2] * 2000)}`;
+      let arr = vertToFaces.get(key);
+      if (!arr) {
+        arr = [];
+        vertToFaces.set(key, arr);
+      }
+      arr.push(i);
+    }
+  }
+
+  const normals = new Float32Array(data.positions.length);
+  const creaseCos = Math.cos(THREE.MathUtils.degToRad(52));
+  const acc = new THREE.Vector3();
+
+  for (let i = 0; i < triCount; i++) {
+    const fn = faceNormals[i];
+    const b = i * 9;
+    for (let k = 0; k < 3; k++) {
+      const idx = b + k * 3;
+      const key = `${Math.round(data.positions[idx] * 2000)},${Math.round(data.positions[idx + 1] * 2000)},${Math.round(data.positions[idx + 2] * 2000)}`;
+      const adjacent = vertToFaces.get(key);
+      acc.copy(fn);
+      if (adjacent && adjacent.length > 1) {
+        for (let j = 0; j < adjacent.length; j++) {
+          const otherIdx = adjacent[j];
+          if (otherIdx === i) continue;
+          const ofn = faceNormals[otherIdx];
+          if (fn.dot(ofn) >= creaseCos) {
+            acc.add(ofn);
+          }
+        }
+      }
+      if (acc.lengthSq() > 1e-12) acc.normalize();
+      normals[idx] = acc.x;
+      normals[idx + 1] = acc.y;
+      normals[idx + 2] = acc.z;
+    }
+  }
+
+  geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
   geo.computeBoundingBox();
   geo.computeBoundingSphere();
   return geo;

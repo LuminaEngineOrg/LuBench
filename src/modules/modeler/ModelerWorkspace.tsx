@@ -7,6 +7,7 @@ import {
   ArrowUpFromLine,
   Box,
   BoxSelect,
+  Camera,
   Combine,
   Compass,
   Copy,
@@ -669,7 +670,11 @@ export const ModelerWorkspace: React.FC = () => {
     camera.position.set(5.2, 3.8, 6.2);
     cameraRef.current = camera;
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      alpha: true,
+      preserveDrawingBuffer: true,
+    });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(container.clientWidth, container.clientHeight);
     renderer.shadowMap.enabled = true;
@@ -780,6 +785,65 @@ export const ModelerWorkspace: React.FC = () => {
       RIGHT: null as unknown as THREE.MOUSE,
     };
     orbitRef.current = orbit;
+
+    // Expose camera & offscreen-safe PNG screenshot hook for Camera Presets & MCP capture_viewport
+    const viewportApi = {
+      setCamera: (pos: number[], target: number[]) => {
+        if (pos.length >= 3) camera.position.set(pos[0], pos[1], pos[2]);
+        if (target.length >= 3) orbit.target.set(target[0], target[1], target[2]);
+        camera.lookAt(orbit.target);
+        orbit.update();
+      },
+      capture: (opts: { position?: number[]; target?: number[]; hideObjects?: string[] }) => {
+        const prevPos = camera.position.clone();
+        const prevTarget = orbit.target.clone();
+        const prevBg = scene.background;
+        const hiddenBackups: Array<{ mesh: THREE.Mesh; wasVisible: boolean }> = [];
+        const gizmoHelper = tControls.getHelper();
+        const prevGizmoVis = gizmoHelper.visible;
+
+        try {
+          if (opts.position && opts.position.length >= 3) {
+            camera.position.set(opts.position[0], opts.position[1], opts.position[2]);
+          }
+          if (opts.target && opts.target.length >= 3) {
+            orbit.target.set(opts.target[0], opts.target[1], opts.target[2]);
+          }
+          camera.lookAt(orbit.target);
+          gizmoHelper.visible = false;
+
+          if (opts.hideObjects && opts.hideObjects.length > 0) {
+            const hideSet = new Set(opts.hideObjects);
+            const st = useStudioStore.getState();
+            for (const o of st.objects) {
+              if (hideSet.has(o.name)) {
+                const m = meshMapRef.current.get(o.id);
+                if (m) {
+                  hiddenBackups.push({ mesh: m, wasVisible: m.visible });
+                  m.visible = false;
+                }
+              }
+            }
+          }
+
+          const isLight = useStudioStore.getState().theme === 'light';
+          scene.background = new THREE.Color(isLight ? 0xdbe2ee : 0x161a24);
+          renderer.render(scene, camera);
+          return renderer.domElement.toDataURL('image/png');
+        } finally {
+          scene.background = prevBg;
+          gizmoHelper.visible = prevGizmoVis;
+          for (const b of hiddenBackups) b.mesh.visible = b.wasVisible;
+          if (opts.position || opts.target) {
+            camera.position.copy(prevPos);
+            orbit.target.copy(prevTarget);
+            orbit.update();
+          }
+          renderer.render(scene, camera);
+        }
+      },
+    };
+    (window as unknown as Record<string, unknown>).__lubenchViewport = viewportApi;
 
     // Unity-style Flythrough Camera
     const fly = {
@@ -2294,6 +2358,40 @@ export const ModelerWorkspace: React.FC = () => {
           <button className={`btn sm ${showAxes ? 'active' : ''}`} onClick={toggleAxes} title="Axes">
             <Compass size={13} />
           </button>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, paddingLeft: 3 }}>
+            <Camera size={13} style={{ color: 'var(--text-muted)' }} />
+            <select
+              style={{ width: 84, padding: '3px 5px', fontSize: 11 }}
+              defaultValue="persp"
+              onChange={(e) => {
+                const api = (window as unknown as Record<string, unknown>).__lubenchViewport as
+                  | { setCamera: (pos: number[], target: number[]) => void }
+                  | undefined;
+                if (!api) return;
+                const presets: Record<string, { pos: number[]; target: number[] }> = {
+                  persp: { pos: [3.8, 2.0, 3.9], target: [0, 0.55, 0] },
+                  front: { pos: [0, 0.85, 4.6], target: [0, 0.55, 0] },
+                  rear: { pos: [0, 0.95, -4.6], target: [0, 0.55, 0] },
+                  side: { pos: [4.8, 0.85, 0], target: [0, 0.55, 0] },
+                  top: { pos: [0, 5.8, 0.01], target: [0, 0.4, 0] },
+                  engine: { pos: [1.3, 1.55, 2.55], target: [0, 0.55, 1.35] },
+                  cabin: { pos: [-1.45, 1.35, -0.55], target: [0, 0.65, 0.35] },
+                };
+                const p = presets[e.target.value];
+                if (p) api.setCamera(p.pos, p.target);
+              }}
+              title="Camera View Preset"
+            >
+              <option value="persp">Cam 3/4</option>
+              <option value="front">Front</option>
+              <option value="rear">Rear</option>
+              <option value="side">Side</option>
+              <option value="top">Top</option>
+              <option value="engine">Engine</option>
+              <option value="cabin">Cabin</option>
+            </select>
+          </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 4, paddingLeft: 3 }}>
             <Sun size={13} style={{ color: 'var(--text-muted)' }} />

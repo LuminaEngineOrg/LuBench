@@ -66,6 +66,11 @@ export async function syncMcpSceneState(snapshot: unknown): Promise<void> {
   }
 }
 
+export async function submitMcpCapture(requestId: number, dataUrl: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('submit_mcp_capture', { requestId, dataUrl });
+}
+
 export async function listenMcpCommands(
   handler: (payload: { tool: string; arguments: Record<string, unknown> }) => void
 ): Promise<UnlistenFn | null> {
