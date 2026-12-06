@@ -365,8 +365,18 @@ export const TextureWorkspace: React.FC = () => {
   };
 
   return (
-    <div style={{ display: 'grid', gridTemplateRows: '40px 1fr', height: '100%', minHeight: 0 }}>
-      {/* Texture Studio v0.3.0 Sub-Navigation Bar */}
+    <div
+      style={{
+        display: 'grid',
+        gridTemplateRows: '40px 1fr',
+        width: '100%',
+        height: '100%',
+        flex: 1,
+        minWidth: 0,
+        minHeight: 0,
+      }}
+    >
+      {/* Texture Studio v0.3.1 Sub-Navigation Bar */}
       <div
         style={{
           display: 'flex',
@@ -376,9 +386,12 @@ export const TextureWorkspace: React.FC = () => {
           background: 'var(--bg-elevated)',
           borderBottom: '1px solid var(--border)',
           gap: 10,
+          width: '100%',
+          minWidth: 0,
+          overflow: 'hidden',
         }}
       >
-        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexShrink: 0 }}>
           {SUB_TABS.map((t) => (
             <button
               key={t.id}
@@ -389,12 +402,20 @@ export const TextureWorkspace: React.FC = () => {
             </button>
           ))}
         </div>
-        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-          Texture Studio v0.3.0 · UV Unwrap · Procedural PBR Graph (up to 4K) · Layered 3D Paint · Map Baker
+        <div
+          style={{
+            fontSize: 11,
+            color: 'var(--text-muted)',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          Texture Studio v0.3.1 · UV Unwrap · PBR Node Graph (up to 4K) · Layered 3D Paint · Map Baker
         </div>
       </div>
 
-      <div style={{ minHeight: 0, height: '100%', overflow: 'hidden' }}>
+      <div style={{ width: '100%', height: '100%', minWidth: 0, minHeight: 0, overflow: 'hidden', display: 'flex' }}>
         {subTab === 'uv' && <UVEditorPanel />}
         {subTab === 'graph' && <TextureNodeGraphPanel />}
         {subTab === 'paint3d' && <Texture3DPaintPanel />}

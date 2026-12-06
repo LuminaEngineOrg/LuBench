@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Download, Flame, Layers, Sparkles, Wand2 } from 'lucide-react';
 import { useStudioStore } from '../../store/useStudioStore';
+import { ResizableLayout } from '../../components/ResizableLayout';
 import { bakeObjectMaps, type BakeOutput } from '../../utils/textureBaker';
 
 export const TextureBakerPanel: React.FC = () => {
@@ -139,19 +140,8 @@ export const TextureBakerPanel: React.FC = () => {
     },
   ];
 
-  return (
-    <div style={{ display: 'grid', gridTemplateColumns: '300px 1fr', height: '100%', minHeight: 0 }}>
-      <aside
-        style={{
-          borderRight: '1px solid var(--border)',
-          background: 'var(--bg-panel)',
-          padding: 12,
-          overflowY: 'auto',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 12,
-        }}
-      >
+  const leftContent = (
+    <>
         <div>
           <div className="section-title">Bake Targets</div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 6 }}>
@@ -342,9 +332,11 @@ export const TextureBakerPanel: React.FC = () => {
             </button>
           </>
         )}
-      </aside>
+    </>
+  );
 
-      <section className="panel-body" style={{ padding: 20, overflowY: 'auto' }}>
+  const centerContent = (
+      <section className="panel-body" style={{ padding: 20, overflowY: 'auto', width: '100%' }}>
         <div className="card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
             <div>
@@ -421,6 +413,13 @@ export const TextureBakerPanel: React.FC = () => {
           </div>
         </div>
       </section>
-    </div>
+  );
+
+  return (
+    <ResizableLayout
+      leftTitle="Baker Settings"
+      leftContent={leftContent}
+      centerContent={centerContent}
+    />
   );
 };

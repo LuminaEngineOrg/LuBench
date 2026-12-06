@@ -18,6 +18,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useStudioStore } from '../../store/useStudioStore';
+import { ResizableLayout } from '../../components/ResizableLayout';
 import { buildGeometryForObject } from '../../utils/exporters';
 import { deriveNormalAndRoughnessFromCanvas } from '../../utils/proceduralTextures';
 
@@ -357,7 +358,7 @@ export const Texture3DPaintPanel: React.FC = () => {
       0.05,
       200
     );
-    camera.position.set(2.4, 1.8, 2.8);
+    camera.position.set(2.8, 2.1, 3.2);
     cameraRef.current = camera;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -627,20 +628,8 @@ export const Texture3DPaintPanel: React.FC = () => {
     commitToStore();
   };
 
-  return (
-    <div style={{ display: 'grid', gridTemplateColumns: '260px 1fr 270px', height: '100%', minHeight: 0 }}>
-      {/* Left Brush & Symmetry Panel */}
-      <aside
-        style={{
-          borderRight: '1px solid var(--border)',
-          background: 'var(--bg-panel)',
-          padding: 12,
-          overflowY: 'auto',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 12,
-        }}
-      >
+  const leftContent = (
+    <>
         <div>
           <div className="section-title">3D Paint Target</div>
           <select
@@ -783,10 +772,11 @@ export const Texture3DPaintPanel: React.FC = () => {
             </button>
           </div>
         </div>
-      </aside>
+    </>
+  );
 
-      {/* Center Live 3D Painting Viewport */}
-      <div style={{ position: 'relative', overflow: 'hidden', background: 'var(--viewport-bg)' }}>
+  const centerContent = (
+      <div style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden', background: 'var(--viewport-bg)' }}>
         <div
           ref={mountRef}
           style={{ width: '100%', height: '100%', cursor: 'crosshair' }}
@@ -808,19 +798,10 @@ export const Texture3DPaintPanel: React.FC = () => {
           Left-Drag on 3D mesh to paint ({editingMask ? 'Layer Mask' : channel.toUpperCase()}) · Right-Drag to orbit · Middle-Drag to pan · Scroll to zoom
         </div>
       </div>
+  );
 
-      {/* Right Layers & Masks Stack */}
-      <aside
-        style={{
-          borderLeft: '1px solid var(--border)',
-          background: 'var(--bg-panel)',
-          padding: 12,
-          overflowY: 'auto',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 10,
-        }}
-      >
+  const rightContent = (
+    <>
         <div className="field-row">
           <span className="section-title">
             <Layers size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />
@@ -1018,7 +999,16 @@ export const Texture3DPaintPanel: React.FC = () => {
             )}
           </div>
         )}
-      </aside>
-    </div>
+    </>
+  );
+
+  return (
+    <ResizableLayout
+      leftTitle="Brush & Symmetry"
+      leftContent={leftContent}
+      centerContent={centerContent}
+      rightTitle="Layers & Masks"
+      rightContent={rightContent}
+    />
   );
 };

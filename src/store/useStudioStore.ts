@@ -19,6 +19,10 @@ import {
 } from '../utils/modifiers';
 import { evaluateBooleanCSG } from '../utils/csg';
 import { DEFAULT_JOINT, wouldCreateJointCycle } from '../utils/rigEvaluator';
+import {
+  buildLuminaGTCoupeObjects,
+  type BuiltinModelId,
+} from '../utils/builtinCarLibrary';
 import type { ImportedMeshEntry } from '../utils/importers';
 
 export type StudioTab = 'modeler' | 'textures' | 'shaders' | 'assets';
@@ -328,11 +332,12 @@ interface StudioState {
   updateObjectJoint: (id: string, patch: Partial<ObjectJoint>) => void;
   weldObjectsToActive: (ids: string[]) => void;
 
-  // Custom Primitives Library (load / save / unload / spawn)
+  // Custom Primitives & Standard Library
   saveObjectAsPrimitive: (objectId: string, customName?: string) => CustomPrimitiveAsset | null;
   loadCustomPrimitive: (asset: CustomPrimitiveAsset) => void;
   unloadCustomPrimitive: (primitiveId: string) => void;
   spawnCustomPrimitive: (primitiveId: string) => void;
+  spawnBuiltinModel: (modelId: BuiltinModelId, replaceScene?: boolean) => void;
 
   // Full Project Save / Load
   serializeProject: () => string;
@@ -1493,6 +1498,45 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       isolatedObjectId: null,
       statusMessage: `Spawned custom primitive "${asset.name}"`,
     }));
+  },
+
+  spawnBuiltinModel: (modelId, replaceScene = false) => {
+    if (modelId !== 'lumina-gt-coupe') return;
+    get().pushUndoSnapshot(replaceScene ? 'Load Lumina GT Coupe' : 'Spawn Lumina GT Coupe');
+    const carObjects = buildLuminaGTCoupeObjects(nextId);
+    const rootId = carObjects[0]?.id ?? null;
+    const totalTris = carObjects.reduce(
+      (sum, o) => sum + (o.customMesh ? Math.floor(o.customMesh.positions.length / 9) : 0),
+      0
+    );
+
+    if (replaceScene) {
+      set({
+        projectName: 'Lumina_GT_Coupe',
+        showMainMenu: false,
+        activeTab: 'modeler',
+        editorMode: 'object',
+        objects: carObjects,
+        selectedObjectId: rootId,
+        selectedObjectIds: rootId ? [rootId] : [],
+        isolatedObjectId: null,
+        selectedVertexKeys: [],
+        selectedEdgeKeys: [],
+        selectedFaceIndices: [],
+        statusMessage: `Loaded Standard Library model "Lumina GT Coupe" (${carObjects.length} parts, ${totalTris.toLocaleString()} tris, 42 joints)`,
+      });
+    } else {
+      set((s) => ({
+        showMainMenu: false,
+        activeTab: 'modeler',
+        editorMode: 'object',
+        objects: [...s.objects, ...carObjects],
+        selectedObjectId: rootId,
+        selectedObjectIds: rootId ? [rootId] : [],
+        isolatedObjectId: null,
+        statusMessage: `Spawned "Lumina GT Coupe" (${carObjects.length} parts, 42 rigged joints) from Standard Library`,
+      }));
+    }
   },
 
   serializeProject: () => {

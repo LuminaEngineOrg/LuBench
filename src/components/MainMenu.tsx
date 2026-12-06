@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   Box,
+  Car,
   Clock,
   FolderOpen,
   Moon,
@@ -33,6 +34,7 @@ export const MainMenu: React.FC = () => {
     mcpRunning,
     mcpPort,
     createNewBlankProject,
+    spawnBuiltinModel,
     saveCurrentProject,
     openSavedProject,
     deleteSavedProject,
@@ -111,7 +113,7 @@ export const MainMenu: React.FC = () => {
         <div className="brand">
           <div className="brand-badge">LB</div>
           <span>LuBench Studio</span>
-          <span className="badge-pill">v0.3.0</span>
+          <span className="badge-pill">v0.3.1</span>
         </div>
 
         <div className="topbar-right">
@@ -199,6 +201,24 @@ export const MainMenu: React.FC = () => {
               </button>
               <button className="btn" onClick={handleSaveCurrentToAll} title="Save current scene to Saves">
                 <Save size={13} /> Save
+              </button>
+            </div>
+          </div>
+
+          <div className="menu-action-card">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 14 }}>
+              <Car size={16} /> Lumina GT Coupe (Library)
+            </div>
+            <div style={{ color: 'var(--text-muted)', fontSize: 12, flex: 1 }}>
+              Standard built-in rigged Sports Coupe (43 parts, V8 engine, cabin interior, opening doors/hood/trunk & steering).
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                className="btn primary"
+                style={{ flex: 1 }}
+                onClick={() => spawnBuiltinModel('lumina-gt-coupe', true)}
+              >
+                <Car size={13} /> Open Car Project
               </button>
             </div>
           </div>

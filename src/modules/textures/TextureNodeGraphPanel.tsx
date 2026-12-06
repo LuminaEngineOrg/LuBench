@@ -11,6 +11,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { useStudioStore } from '../../store/useStudioStore';
+import { ResizableLayout } from '../../components/ResizableLayout';
 import {
   evaluateTextureGraph,
   TEXTURE_GRAPH_PRESETS,
@@ -319,20 +320,8 @@ export const TextureNodeGraphPanel: React.FC = () => {
     );
   };
 
-  return (
-    <div style={{ display: 'grid', gridTemplateColumns: '220px 1fr 280px', height: '100%', minHeight: 0 }}>
-      {/* Left Node Palette & Presets */}
-      <aside
-        style={{
-          borderRight: '1px solid var(--border)',
-          background: 'var(--bg-panel)',
-          padding: 10,
-          overflowY: 'auto',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 10,
-        }}
-      >
+  const leftContent = (
+    <>
         <div>
           <div className="section-title">Graph Presets</div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 6 }}>
@@ -386,12 +375,15 @@ export const TextureNodeGraphPanel: React.FC = () => {
             </div>
           </div>
         ))}
-      </aside>
+    </>
+  );
 
-      {/* Center Interactive Node Graph Canvas */}
+  const centerContent = (
       <div
         style={{
           position: 'relative',
+          width: '100%',
+          height: '100%',
           overflow: 'hidden',
           background: 'var(--bg-root)',
           backgroundImage:
@@ -668,19 +660,10 @@ export const TextureNodeGraphPanel: React.FC = () => {
           </span>
         </div>
       </div>
+  );
 
-      {/* Right Preview, Inspector & 4K Export */}
-      <aside
-        style={{
-          borderLeft: '1px solid var(--border)',
-          background: 'var(--bg-panel)',
-          padding: 12,
-          overflowY: 'auto',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 12,
-        }}
-      >
+  const rightContent = (
+    <>
         <div>
           <div className="field-row" style={{ marginBottom: 6 }}>
             <span className="section-title">PBR Channel Preview</span>
@@ -802,7 +785,16 @@ export const TextureNodeGraphPanel: React.FC = () => {
             Save as New PBR Texture Asset
           </button>
         </div>
-      </aside>
-    </div>
+    </>
+  );
+
+  return (
+    <ResizableLayout
+      leftTitle="Node Palette"
+      leftContent={leftContent}
+      centerContent={centerContent}
+      rightTitle="PBR Preview & Inspector"
+      rightContent={rightContent}
+    />
   );
 };

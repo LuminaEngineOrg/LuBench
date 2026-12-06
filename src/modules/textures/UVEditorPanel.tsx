@@ -14,6 +14,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { useStudioStore } from '../../store/useStudioStore';
+import { ResizableLayout } from '../../components/ResizableLayout';
 import { createEditableMeshFromPrimitive } from '../../utils/meshEditor';
 import {
   extractUVIslands,
@@ -301,9 +302,11 @@ export const UVEditorPanel: React.FC = () => {
   }, [workingUVs, selectedIslandIds, bgMode, showFill, zoom, pan]);
 
   useEffect(() => {
-    const onResize = () => drawCanvas();
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+    const canvas = canvasRef.current;
+    if (!canvas || !canvas.parentElement) return;
+    const ro = new ResizeObserver(() => drawCanvas());
+    ro.observe(canvas.parentElement);
+    return () => ro.disconnect();
   });
 
   const hitTestIsland = (clientX: number, clientY: number): number | null => {
@@ -489,20 +492,8 @@ export const UVEditorPanel: React.FC = () => {
     setStatusMessage(`Applied UV Checker Grid to "${targetObj.name}" — switch to 3D Modeler or 3D Paint to inspect`);
   };
 
-  return (
-    <div style={{ display: 'grid', gridTemplateColumns: '270px 1fr', height: '100%', minHeight: 0 }}>
-      {/* Left UV Controls */}
-      <aside
-        style={{
-          borderRight: '1px solid var(--border)',
-          background: 'var(--bg-panel)',
-          padding: 12,
-          overflowY: 'auto',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 12,
-        }}
-      >
+  const leftContent = (
+    <>
         <div>
           <div className="section-title">Target 3D Object</div>
           <select
@@ -520,6 +511,11 @@ export const UVEditorPanel: React.FC = () => {
             Triangles: {Math.floor(workingUVs.length / 6)} · Islands: {islands.length}
             {coveragePct !== null ? ` · Coverage: ${coveragePct}%` : ''}
           </div>
+          {islands.length === 1 && Math.floor(workingUVs.length / 6) >= 12 && (
+            <div style={{ fontSize: 10.5, color: 'var(--accent-warn)', marginTop: 4 }}>
+              Tip: Overlapping primitive UVs detected — click <strong>Unwrap Mesh UVs</strong> to split faces into separate islands.
+            </div>
+          )}
         </div>
 
         <div className="divider" />
@@ -690,10 +686,11 @@ export const UVEditorPanel: React.FC = () => {
             </button>
           </div>
         </div>
-      </aside>
+    </>
+  );
 
-      {/* Main 2D UV Canvas */}
-      <div style={{ position: 'relative', overflow: 'hidden', background: '#0f131b' }}>
+  const centerContent = (
+      <div style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden', background: '#0f131b' }}>
         <canvas
           ref={canvasRef}
           style={{ width: '100%', height: '100%', display: 'block', cursor: tool === 'select' ? 'pointer' : 'grab' }}
@@ -780,6 +777,13 @@ export const UVEditorPanel: React.FC = () => {
           Click island to select · Shift+Click multi-select · Drag to {tool} · Right-Drag / Alt+Drag to pan · Scroll to zoom
         </div>
       </div>
-    </div>
+  );
+
+  return (
+    <ResizableLayout
+      leftTitle="UV Unwrap & Tools"
+      leftContent={leftContent}
+      centerContent={centerContent}
+    />
   );
 };

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Box,
+  Car,
   Check,
   Copy,
   Download,
@@ -25,6 +26,7 @@ import {
   startMcpServer,
   stopMcpServer,
 } from '../utils/tauriBridge';
+import { BUILTIN_LIBRARY_MODELS } from '../utils/builtinCarLibrary';
 import { saveTextFile } from '../utils/exporters';
 
 type SettingsSection = 'general' | 'mcp' | 'primitives';
@@ -55,6 +57,7 @@ export const SettingsModal: React.FC = () => {
     loadCustomPrimitive,
     unloadCustomPrimitive,
     spawnCustomPrimitive,
+    spawnBuiltinModel,
     serializeProject,
     loadProjectJson,
     setStatusMessage,
@@ -441,6 +444,51 @@ export const SettingsModal: React.FC = () => {
 
             {section === 'primitives' && (
               <>
+                <div className="card">
+                  <div className="section-title" style={{ margin: 0 }}>
+                    Standard Built-in Library ({BUILTIN_LIBRARY_MODELS.length})
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {BUILTIN_LIBRARY_MODELS.map((model) => (
+                      <div
+                        key={model.id}
+                        className="stat-card"
+                        style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
+                      >
+                        <div>
+                          <strong style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <Car size={13} /> {model.name}
+                          </strong>
+                          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                            {model.partsCount} parts · {model.jointsCount} mechanical joints · {model.category}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 5 }}>
+                          <button
+                            className="btn sm primary"
+                            onClick={() => {
+                              spawnBuiltinModel(model.id, false);
+                              setSettingsOpen(false);
+                            }}
+                          >
+                            <Plus size={12} /> Spawn
+                          </button>
+                          <button
+                            className="btn sm"
+                            onClick={() => {
+                              spawnBuiltinModel(model.id, true);
+                              setSettingsOpen(false);
+                            }}
+                            title="Replace current scene with this model"
+                          >
+                            New Scene
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
                 <div className="card">
                   <div className="section-title" style={{ margin: 0 }}>
                     Save / Load Custom Primitives (`.luprim.json`)

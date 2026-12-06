@@ -8,6 +8,7 @@ import {
   Box,
   BoxSelect,
   Camera,
+  Car,
   Combine,
   Compass,
   Copy,
@@ -51,6 +52,7 @@ import {
   type TextureAsset,
 } from '../../store/useStudioStore';
 import { buildGeometryForObject } from '../../utils/exporters';
+import { BUILTIN_LIBRARY_MODELS } from '../../utils/builtinCarLibrary';
 import {
   bevelFaces,
   collectSelectedVertexKeys,
@@ -350,6 +352,7 @@ export const ModelerWorkspace: React.FC = () => {
     separateSelectedObject,
     saveObjectAsPrimitive,
     spawnCustomPrimitive,
+    spawnBuiltinModel,
     updateObject,
     updateObjectMesh,
     setObjectSegments,
@@ -2084,6 +2087,31 @@ export const ModelerWorkspace: React.FC = () => {
             e.target.value = '';
           }}
         />
+      </div>
+
+      <div className="divider" />
+
+      <div>
+        <div className="section-title">Standard Library</div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+          {BUILTIN_LIBRARY_MODELS.map((m) => (
+            <button
+              key={m.id}
+              className="btn sm"
+              style={{ justifyContent: 'space-between', width: '100%' }}
+              title={`${m.description} (${m.partsCount} parts, ${m.jointsCount} rigged joints)`}
+              onClick={() => spawnBuiltinModel(m.id, false)}
+            >
+              <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <Car size={13} />
+                {m.name}
+              </span>
+              <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+                {m.partsCount}p · Rig
+              </span>
+            </button>
+          ))}
+        </div>
       </div>
 
       {customPrimitives.length > 0 && (
