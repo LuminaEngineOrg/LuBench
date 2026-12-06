@@ -96,10 +96,12 @@ export const App: React.FC = () => {
     });
   }, [projectName, objects, textures, shaders]);
 
-  // Subscribe to MCP tool commands emitted by the local Tauri MCP server
+  // Subscribe to MCP tool commands emitted by the local Tauri MCP server (StrictMode-safe!)
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | null = null;
     listenMcpCommands(({ tool, arguments: args }) => {
+      if (cancelled) return;
       const st = useStudioStore.getState();
 
       if (tool === 'clear_scene') {
@@ -161,10 +163,15 @@ export const App: React.FC = () => {
       }
     })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) {
+          if (fn) fn();
+        } else {
+          unlisten = fn;
+        }
       })
       .catch(() => {});
     return () => {
+      cancelled = true;
       if (unlisten) unlisten();
     };
   }, []);
