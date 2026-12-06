@@ -70,10 +70,17 @@ export async function listenMcpCommands(
   handler: (payload: { tool: string; arguments: Record<string, unknown> }) => void
 ): Promise<UnlistenFn | null> {
   if (!isTauriRuntime()) return null;
-  return await listen<{ tool: string; arguments: Record<string, unknown> }>(
+  const win = window as unknown as Record<string, unknown>;
+  if (typeof win.__lubench_mcp_unlisten === 'function') {
+    (win.__lubench_mcp_unlisten as () => void)();
+    win.__lubench_mcp_unlisten = null;
+  }
+  const unlisten = await listen<{ tool: string; arguments: Record<string, unknown> }>(
     'mcp-command',
     (event) => handler(event.payload)
   );
+  win.__lubench_mcp_unlisten = unlisten;
+  return unlisten;
 }
 
 export function joinPath(dir: string, filename: string): string {

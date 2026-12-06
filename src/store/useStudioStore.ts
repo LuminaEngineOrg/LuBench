@@ -774,13 +774,20 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       },
     };
 
-    set((s) => ({
-      showMainMenu: false,
-      objects: [...s.objects, obj],
-      selectedObjectId: id,
-      selectedObjectIds: [id],
-      statusMessage: `MCP created "${obj.name}" (${Math.floor(vertCount / 3)} tris)`,
-    }));
+    set((s) => {
+      const existing = s.objects.find((o) => o.name === obj.name);
+      const nextObjects = existing
+        ? s.objects.map((o) => (o.id === existing.id ? { ...obj, id: existing.id } : o))
+        : [...s.objects, obj];
+      const activeId = existing ? existing.id : id;
+      return {
+        showMainMenu: false,
+        objects: nextObjects,
+        selectedObjectId: activeId,
+        selectedObjectIds: [activeId],
+        statusMessage: `MCP created "${obj.name}" (${Math.floor(vertCount / 3)} tris)`,
+      };
+    });
   },
 
   setActiveTab: (activeTab) => set({ activeTab }),
