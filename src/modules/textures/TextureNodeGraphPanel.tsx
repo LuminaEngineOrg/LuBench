@@ -255,7 +255,9 @@ export const TextureNodeGraphPanel: React.FC = () => {
     }, 140);
   }, [contentSignature]);
 
-  const selectedNode = graph.nodes.find((n) => n.id === selectedNodeId) ?? graph.nodes[0] ?? null;
+  const selectedNode = selectedNodeId
+    ? graph.nodes.find((n) => n.id === selectedNodeId) ?? null
+    : null;
   const activeTex = textures.find((t) => t.id === activeTextureId) ?? textures[0] ?? null;
 
   useEffect(() => {
@@ -595,9 +597,18 @@ export const TextureNodeGraphPanel: React.FC = () => {
         backgroundSize: `${Math.max(12, Math.round(22 * zoom))}px ${Math.max(12, Math.round(22 * zoom))}px`,
         backgroundPosition: `${pan.x}px ${pan.y}px`,
       }}
-      onPointerDown={(e) => {
-        if (e.target === e.currentTarget || (e.target as HTMLElement).tagName === 'svg') {
-          setPendingFrom(null);
+      onContextMenu={(e) => e.preventDefault()}
+      onAuxClick={(e) => {
+        if (e.button === 1) e.preventDefault();
+      }}
+      onPointerDownCapture={(e) => {
+        // Middle mouse button (wheel press) or Right mouse button ALWAYS pans the graph anywhere!
+        if (e.button === 1 || e.button === 2) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (document.activeElement instanceof HTMLElement) {
+            document.activeElement.blur();
+          }
           dragRef.current = {
             kind: 'pan',
             startX: e.clientX,
@@ -606,6 +617,22 @@ export const TextureNodeGraphPanel: React.FC = () => {
             origY: pan.y,
           };
         }
+      }}
+      onPointerDown={(e) => {
+        if (e.button !== 0) return;
+        // Clicking empty canvas clears node focus & blurs focused inputs, and drags to pan!
+        setSelectedNodeId('');
+        setPendingFrom(null);
+        if (document.activeElement instanceof HTMLElement) {
+          document.activeElement.blur();
+        }
+        dragRef.current = {
+          kind: 'pan',
+          startX: e.clientX,
+          startY: e.clientY,
+          origX: pan.x,
+          origY: pan.y,
+        };
       }}
       onWheel={(e) => {
         e.preventDefault();
@@ -618,6 +645,7 @@ export const TextureNodeGraphPanel: React.FC = () => {
           inset: 0,
           transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
           transformOrigin: '0 0',
+          pointerEvents: 'none',
         }}
       >
         {/* Bezier Wires SVG */}
@@ -665,6 +693,7 @@ export const TextureNodeGraphPanel: React.FC = () => {
             <div
               key={node.id}
               onPointerDown={(e) => {
+                if (e.button !== 0) return;
                 e.stopPropagation();
                 setSelectedNodeId(node.id);
                 dragRef.current = {
@@ -687,6 +716,7 @@ export const TextureNodeGraphPanel: React.FC = () => {
                 boxShadow: isSel ? '0 0 0 2px var(--accent-soft), var(--shadow-float)' : 'var(--shadow-float)',
                 overflow: 'visible',
                 cursor: 'grab',
+                pointerEvents: 'auto',
               }}
             >
               {/* Header */}
@@ -803,16 +833,16 @@ export const TextureNodeGraphPanel: React.FC = () => {
                 })}
               </div>
 
-              {/* Zero-lag Canvas Thumbnail */}
+              {/* Zero-lag Square 1:1 Canvas Thumbnail */}
               {thumbRgba && previewData && (
-                <div style={{ padding: '0 8px 8px' }}>
+                <div style={{ padding: '4px 10px 10px', display: 'flex', justifyContent: 'center' }}>
                   <RgbaCanvas
                     rgba={thumbRgba}
                     size={previewData.thumbSize}
                     style={{
-                      width: '100%',
-                      height: 76,
-                      objectFit: 'cover',
+                      width: 118,
+                      height: 118,
+                      aspectRatio: '1',
                       borderRadius: 5,
                       border: '1px solid var(--border)',
                       display: 'block',
@@ -932,7 +962,7 @@ export const TextureNodeGraphPanel: React.FC = () => {
 
       <div className="divider" />
 
-      {selectedNode && (
+      {selectedNode ? (
         <div>
           <div className="field-row" style={{ marginBottom: 6 }}>
             <span className="section-title">Node: {selectedNode.label}</span>
@@ -963,6 +993,10 @@ export const TextureNodeGraphPanel: React.FC = () => {
               </div>
             )}
           </div>
+        </div>
+      ) : (
+        <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+          No node selected. Click any node to edit parameters, or drag canvas / middle-mouse to pan.
         </div>
       )}
 

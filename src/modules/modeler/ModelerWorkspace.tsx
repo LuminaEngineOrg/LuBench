@@ -417,11 +417,16 @@ export const ModelerWorkspace: React.FC = () => {
   // Live 3D paint session ref
   const paintSessionRef = useRef<{
     active: boolean;
+    ready: boolean;
+    commitOnReady: boolean;
+    objectId: string;
     textureId: string;
     canvas: HTMLCanvasElement;
     ctx: CanvasRenderingContext2D;
     canvasTex: THREE.CanvasTexture;
     uvClipTris: Array<[[number, number], [number, number], [number, number]]> | null;
+    pendingUVs: THREE.Vector2[];
+    lastUV: THREE.Vector2 | null;
   } | null>(null);
 
   const selectedObj = objects.find((o) => o.id === selectedObjectId) ?? null;
@@ -1089,14 +1094,15 @@ export const ModelerWorkspace: React.FC = () => {
       return hits[0] ?? null;
     };
 
-    const drawBrushDab = (uv: THREE.Vector2) => {
-      const session = paintSessionRef.current;
-      if (!session) return;
-      const { canvas, ctx, canvasTex, uvClipTris } = session;
+    const paintCircleOnSession = (
+      session: NonNullable<typeof paintSessionRef.current>,
+      u: number,
+      v: number
+    ) => {
+      const { canvas, ctx, uvClipTris } = session;
       const st = useStudioStore.getState();
-
-      const px = uv.x * canvas.width;
-      const py = (1 - uv.y) * canvas.height;
+      const px = (((u % 1) + 1) % 1) * canvas.width;
+      const py = (1 - (((v % 1) + 1) % 1)) * canvas.height;
 
       ctx.save();
       if (uvClipTris && uvClipTris.length > 0) {
@@ -1115,30 +1121,75 @@ export const ModelerWorkspace: React.FC = () => {
       ctx.arc(px, py, st.paintSize / 2, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
-
-      canvasTex.needsUpdate = true;
     };
 
-    const beginPaintStroke = (obj: SceneObject, mesh: THREE.Mesh, hit: THREE.Intersection) => {
+    const drawBrushDab = (uv: THREE.Vector2) => {
+      const session = paintSessionRef.current;
+      if (!session) return;
+      if (!session.ready) {
+        session.pendingUVs.push(uv.clone());
+        return;
+      }
+
+      const st = useStudioStore.getState();
+      const prev = session.lastUV;
+      if (prev) {
+        const du = uv.x - prev.x;
+        const dv = uv.y - prev.y;
+        const distUV = Math.hypot(du, dv);
+        // Smooth continuous interpolation along stroke (skip bridging across UV island seams > 0.22)
+        if (distUV > 0 && distUV < 0.22) {
+          const distPx = distUV * session.canvas.width;
+          const stepPx = Math.max(1.5, st.paintSize * 0.25);
+          const steps = Math.max(1, Math.ceil(distPx / stepPx));
+          for (let i = 1; i <= steps; i++) {
+            const t = i / steps;
+            paintCircleOnSession(session, prev.x + du * t, prev.y + dv * t);
+          }
+        } else {
+          paintCircleOnSession(session, uv.x, uv.y);
+        }
+      } else {
+        paintCircleOnSession(session, uv.x, uv.y);
+      }
+
+      session.lastUV = uv.clone();
+      session.canvasTex.needsUpdate = true;
+    };
+
+    const commitPaintSession = (session: NonNullable<typeof paintSessionRef.current>) => {
+      const st = useStudioStore.getState();
+      const tex = st.textures.find((t) => t.id === session.textureId);
+      const albedoDataUrl = session.canvas.toDataURL('image/png');
+      const derived = deriveNormalAndRoughnessFromCanvas(session.canvas, tex?.normalStrength ?? 2.0);
+      st.updateTexture(session.textureId, { albedoDataUrl, ...derived }, true);
+      session.canvasTex.dispose();
+      if (paintSessionRef.current === session) {
+        paintSessionRef.current = null;
+      }
+    };
+
+    const beginPaintStroke = (obj: SceneObject, hit: THREE.Intersection) => {
       const st = useStudioStore.getState();
       const tex = st.ensurePaintTextureForObject(obj.id);
       if (!tex || !hit.uv) return;
 
+      const latestState = useStudioStore.getState();
       const editable = obj.customMesh ?? createEditableMeshFromPrimitive(obj.primitive, obj.segments);
-      let activeFaces = st.selectedFaceIndices;
+      let activeFaces = latestState.selectedFaceIndices;
 
       if (
-        st.paintOnlySelectedFace &&
+        latestState.paintOnlySelectedFace &&
         activeFaces.length === 0 &&
         hit.faceIndex !== undefined &&
         hit.faceIndex !== null
       ) {
-        activeFaces = getCoplanarFaceGroup(editable, hit.faceIndex, st.selectCoplanarFaces);
-        st.setSelectedFaceIndices(activeFaces);
+        activeFaces = getCoplanarFaceGroup(editable, hit.faceIndex, latestState.selectCoplanarFaces);
+        latestState.setSelectedFaceIndices(activeFaces);
       }
 
       const uvClipTris =
-        st.paintOnlySelectedFace && activeFaces.length > 0
+        latestState.paintOnlySelectedFace && activeFaces.length > 0
           ? getSelectedFaceUVTriangles(editable, activeFaces)
           : null;
 
@@ -1152,26 +1203,59 @@ export const ModelerWorkspace: React.FC = () => {
       canvasTex.wrapS = THREE.RepeatWrapping;
       canvasTex.wrapT = THREE.RepeatWrapping;
 
-      paintSessionRef.current = {
+      const session = {
         active: true,
+        ready: false,
+        commitOnReady: false,
+        objectId: obj.id,
         textureId: tex.id,
         canvas,
         ctx,
         canvasTex,
         uvClipTris,
+        pendingUVs: [hit.uv.clone()],
+        lastUV: null as THREE.Vector2 | null,
       };
+      paintSessionRef.current = session;
       orbit.enabled = false;
 
-      const img = new Image();
-      img.onload = () => {
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        if (mesh.material instanceof THREE.MeshStandardMaterial) {
-          mesh.material.map = canvasTex;
-          mesh.material.needsUpdate = true;
+      const bindLiveCanvas = () => {
+        const liveMesh = meshMapRef.current.get(session.objectId);
+        if (liveMesh && liveMesh.material instanceof THREE.MeshStandardMaterial) {
+          liveMesh.material.map = canvasTex;
+          liveMesh.material.needsUpdate = true;
         }
-        if (hit.uv) drawBrushDab(hit.uv);
       };
-      img.src = tex.albedoDataUrl;
+
+      const finishInit = () => {
+        session.ready = true;
+        bindLiveCanvas();
+        const queued = session.pendingUVs.splice(0);
+        for (const uvPt of queued) {
+          drawBrushDab(uvPt);
+        }
+        if (session.commitOnReady) {
+          commitPaintSession(session);
+        }
+      };
+
+      if (tex.albedoDataUrl) {
+        const img = new Image();
+        img.onload = () => {
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          finishInit();
+        };
+        img.onerror = () => {
+          ctx.fillStyle = obj.material.color || '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          finishInit();
+        };
+        img.src = tex.albedoDataUrl;
+      } else {
+        ctx.fillStyle = obj.material.color || '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        finishInit();
+      }
     };
 
     const stopFlyMode = () => {
@@ -1294,6 +1378,35 @@ export const ModelerWorkspace: React.FC = () => {
         return;
       }
 
+      // 3D Paint Mode: ALWAYS raycast against ALL visible objects so clicks NEVER pass through occluding objects!
+      if (st.editorMode === 'paint') {
+        const hit = getHitOnMeshes(ev);
+        if (!hit || hit.faceIndex === undefined || hit.faceIndex === null) return;
+        const hitId = hit.object.userData.studioId as string | undefined;
+        const hitObj = hitId ? st.objects.find((o) => o.id === hitId) : null;
+        if (!hitObj) return;
+
+        // Intercept BEFORE OrbitControls so dragging on the object paints smoothly instead of orbiting!
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+
+        if (hitObj.id !== st.selectedObjectId) {
+          st.selectObject(hitObj.id, false);
+          st.setSelectedFaceIndices([]);
+        }
+
+        if (ev.shiftKey) {
+          const hitEditable =
+            hitObj.customMesh ?? createEditableMeshFromPrimitive(hitObj.primitive, hitObj.segments);
+          const group = getCoplanarFaceGroup(hitEditable, hit.faceIndex, st.selectCoplanarFaces);
+          st.setSelectedFaceIndices(group);
+          return;
+        }
+
+        beginPaintStroke(hitObj, hit);
+        return;
+      }
+
       const currentObj = st.objects.find((o) => o.id === st.selectedObjectId);
       const currentMesh = st.selectedObjectId ? meshMapRef.current.get(st.selectedObjectId) : null;
       if (!currentObj || !currentMesh) return;
@@ -1384,28 +1497,22 @@ export const ModelerWorkspace: React.FC = () => {
         return;
       }
 
-      // Face Picking or 3D Face Paint
-      const hit = getHitOnMeshes(ev, currentMesh);
+      // Edit Mode: Face Picking (respects front-most occlusion unless X-Ray is ON)
+      const hit = st.xrayMode ? getHitOnMeshes(ev, currentMesh) : getHitOnMeshes(ev);
       if (!hit || hit.faceIndex === undefined || hit.faceIndex === null) return;
+      if (!st.xrayMode && hit.object !== currentMesh) return;
 
-      if (st.editorMode === 'edit' || (st.editorMode === 'paint' && ev.shiftKey)) {
-        const group = getCoplanarFaceGroup(editable, hit.faceIndex, st.selectCoplanarFaces);
-        if (ev.shiftKey && st.editorMode === 'edit') {
-          const merged = new Set(st.selectedFaceIndices);
-          const allSelected = group.every((i) => merged.has(i));
-          for (const i of group) {
-            if (allSelected) merged.delete(i);
-            else merged.add(i);
-          }
-          st.setSelectedFaceIndices(Array.from(merged));
-        } else {
-          st.setSelectedFaceIndices(group);
+      const group = getCoplanarFaceGroup(editable, hit.faceIndex, st.selectCoplanarFaces);
+      if (ev.shiftKey) {
+        const merged = new Set(st.selectedFaceIndices);
+        const allSelected = group.every((i) => merged.has(i));
+        for (const i of group) {
+          if (allSelected) merged.delete(i);
+          else merged.add(i);
         }
-        return;
-      }
-
-      if (st.editorMode === 'paint') {
-        beginPaintStroke(currentObj, currentMesh, hit);
+        st.setSelectedFaceIndices(Array.from(merged));
+      } else {
+        st.setSelectedFaceIndices(group);
       }
     };
 
@@ -1441,11 +1548,12 @@ export const ModelerWorkspace: React.FC = () => {
 
       const session = paintSessionRef.current;
       if (!session || !session.active) return;
-      const st = useStudioStore.getState();
-      const currentMesh = st.selectedObjectId ? meshMapRef.current.get(st.selectedObjectId) : null;
-      if (!currentMesh) return;
-      const hit = getHitOnMeshes(ev, currentMesh);
-      if (!hit || !hit.uv) return;
+      // Raycast against ALL visible objects so painting NEVER passes through occluding foreground meshes!
+      const hit = getHitOnMeshes(ev);
+      if (!hit || !hit.uv || hit.object.userData.studioId !== session.objectId) {
+        session.lastUV = null;
+        return;
+      }
       drawBrushDab(hit.uv);
     };
 
@@ -1466,15 +1574,14 @@ export const ModelerWorkspace: React.FC = () => {
       const session = paintSessionRef.current;
       if (!session || !session.active) return;
       session.active = false;
+      session.lastUV = null;
       if (!fly.active) orbit.enabled = true;
 
-      const st = useStudioStore.getState();
-      const tex = st.textures.find((t) => t.id === session.textureId);
-      const albedoDataUrl = session.canvas.toDataURL('image/png');
-      const derived = deriveNormalAndRoughnessFromCanvas(session.canvas, tex?.normalStrength ?? 2.0);
-      st.updateTexture(session.textureId, { albedoDataUrl, ...derived }, true);
-      session.canvasTex.dispose();
-      paintSessionRef.current = null;
+      if (session.ready) {
+        commitPaintSession(session);
+      } else {
+        session.commitOnReady = true;
+      }
     };
 
     const onWheel = (ev: WheelEvent) => {
@@ -1492,7 +1599,8 @@ export const ModelerWorkspace: React.FC = () => {
       stopFlyMode();
     };
 
-    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    // Capture phase so 3D Paint & Fly intercept BEFORE OrbitControls steals left-drag!
+    renderer.domElement.addEventListener('pointerdown', onPointerDown, true);
     renderer.domElement.addEventListener('wheel', onWheel, { passive: false });
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
@@ -1646,7 +1754,7 @@ export const ModelerWorkspace: React.FC = () => {
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('blur', onWindowBlur);
-      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown, true);
       renderer.domElement.removeEventListener('wheel', onWheel);
       renderer.domElement.removeEventListener('contextmenu', onContextMenu);
       tControls.dispose();
@@ -1774,7 +1882,7 @@ export const ModelerWorkspace: React.FC = () => {
 
       if (
         paintSessionRef.current?.active &&
-        obj.id === selectedObjectId &&
+        obj.id === paintSessionRef.current.objectId &&
         mesh.material instanceof THREE.MeshStandardMaterial
       ) {
         mesh.material.map = paintSessionRef.current.canvasTex;

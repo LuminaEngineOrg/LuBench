@@ -114,6 +114,7 @@ export const Texture3DPaintPanel: React.FC = () => {
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const paintingRef = useRef(false);
+  const lastUVMapRef = useRef<Map<string, THREE.Vector2>>(new Map());
 
   // Composite output canvases driving live Three.js CanvasTextures
   const compAlbedoRef = useRef<HTMLCanvasElement>(makeCanvas(texSize, '#8a95a8'));
@@ -298,7 +299,7 @@ export const Texture3DPaintPanel: React.FC = () => {
     });
   };
 
-  const stampUV = (uv: THREE.Vector2) => {
+  const stampSingleUV = (u: number, v: number) => {
     const st = stateRef.current;
     const layer = layersRef.current.find((l) => l.id === st.activeLayerId);
     if (!layer) return;
@@ -315,8 +316,8 @@ export const Texture3DPaintPanel: React.FC = () => {
         : layer.emissiveCanvas;
 
     const ctx = canvas.getContext('2d')!;
-    const px = (((uv.x % 1) + 1) % 1) * canvas.width;
-    const py = (1 - (((uv.y % 1) + 1) % 1)) * canvas.height;
+    const px = (((u % 1) + 1) % 1) * canvas.width;
+    const py = (1 - (((v % 1) + 1) % 1)) * canvas.height;
 
     if (st.tool === 'eyedropper') {
       const compCtx = compAlbedoRef.current.getContext('2d')!;
@@ -327,7 +328,7 @@ export const Texture3DPaintPanel: React.FC = () => {
         1
       ).data;
       const hex = `#${[pix[0], pix[1], pix[2]]
-        .map((v) => v.toString(16).padStart(2, '0'))
+        .map((val) => val.toString(16).padStart(2, '0'))
         .join('')}`;
       setBrushColor(hex);
       setTool('brush');
@@ -365,6 +366,34 @@ export const Texture3DPaintPanel: React.FC = () => {
     ctx.arc(px, py, r, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
+  };
+
+  const stampUV = (uv: THREE.Vector2, strokeKey = 'main') => {
+    const st = stateRef.current;
+    if (st.tool === 'eyedropper') {
+      stampSingleUV(uv.x, uv.y);
+      return;
+    }
+    const prev = lastUVMapRef.current.get(strokeKey);
+    if (prev) {
+      const du = uv.x - prev.x;
+      const dv = uv.y - prev.y;
+      const distUV = Math.hypot(du, dv);
+      if (distUV > 0 && distUV < 0.22) {
+        const distPx = distUV * texSize;
+        const stepPx = Math.max(1.5, st.brushSize * 0.25);
+        const steps = Math.max(1, Math.ceil(distPx / stepPx));
+        for (let i = 1; i <= steps; i++) {
+          const t = i / steps;
+          stampSingleUV(prev.x + du * t, prev.y + dv * t);
+        }
+      } else {
+        stampSingleUV(uv.x, uv.y);
+      }
+    } else {
+      stampSingleUV(uv.x, uv.y);
+    }
+    lastUVMapRef.current.set(strokeKey, uv.clone());
   };
 
   // Three.js 3D Painting Viewport setup
@@ -448,11 +477,14 @@ export const Texture3DPaintPanel: React.FC = () => {
       ndc.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(ndc, camera);
       const hits = raycaster.intersectObject(meshRef.current, false);
-      if (hits.length === 0 || !hits[0].uv) return;
+      if (hits.length === 0 || !hits[0].uv) {
+        lastUVMapRef.current.clear();
+        return;
+      }
 
       const hit = hits[0];
       if (!hit.uv) return;
-      stampUV(hit.uv);
+      stampUV(hit.uv, 'main');
 
       // 3D Symmetry mirroring (X / Y / Z) via mirrored local raycast!
       const st = stateRef.current;
@@ -469,6 +501,7 @@ export const Texture3DPaintPanel: React.FC = () => {
         const invMat = meshRef.current.matrixWorld;
 
         for (const [sx, sy, sz] of symAxes) {
+          const symKey = `${sx},${sy},${sz}`;
           const mp = new THREE.Vector3(localPt.x * sx, localPt.y * sy, localPt.z * sz);
           const mn = new THREE.Vector3(localNorm.x * sx, localNorm.y * sy, localNorm.z * sz).normalize();
           const originWorld = mp.clone().addScaledVector(mn, 0.25).applyMatrix4(invMat);
@@ -477,7 +510,9 @@ export const Texture3DPaintPanel: React.FC = () => {
           raycaster.set(originWorld, dirWorld);
           const symHits = raycaster.intersectObject(meshRef.current, false);
           if (symHits.length > 0 && symHits[0].uv) {
-            stampUV(symHits[0].uv);
+            stampUV(symHits[0].uv, symKey);
+          } else {
+            lastUVMapRef.current.delete(symKey);
           }
         }
       }
@@ -485,23 +520,39 @@ export const Texture3DPaintPanel: React.FC = () => {
       compositeActiveChannelOnly();
     };
 
+    renderer.domElement.style.touchAction = 'none';
+
     const onDown = (ev: PointerEvent) => {
       if (ev.button !== 0) return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      try {
+        renderer.domElement.setPointerCapture(ev.pointerId);
+      } catch {
+        // Ignore if unsupported
+      }
       paintingRef.current = true;
+      lastUVMapRef.current.clear();
       paintFromEvent(ev);
     };
     const onMove = (ev: PointerEvent) => {
       if (!paintingRef.current) return;
       paintFromEvent(ev);
     };
-    const onUp = () => {
+    const onUp = (ev: PointerEvent) => {
       if (paintingRef.current) {
         paintingRef.current = false;
+        lastUVMapRef.current.clear();
+        try {
+          renderer.domElement.releasePointerCapture(ev.pointerId);
+        } catch {
+          // Ignore
+        }
         commitToStore();
       }
     };
 
-    renderer.domElement.addEventListener('pointerdown', onDown);
+    renderer.domElement.addEventListener('pointerdown', onDown, true);
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
 
@@ -526,7 +577,7 @@ export const Texture3DPaintPanel: React.FC = () => {
     return () => {
       cancelAnimationFrame(rafId);
       ro.disconnect();
-      renderer.domElement.removeEventListener('pointerdown', onDown);
+      renderer.domElement.removeEventListener('pointerdown', onDown, true);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       controls.dispose();

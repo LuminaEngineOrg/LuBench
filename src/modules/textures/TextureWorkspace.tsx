@@ -473,7 +473,7 @@ export const TextureWorkspace: React.FC = () => {
             whiteSpace: 'nowrap',
           }}
         >
-          Texture Studio v0.3.3 · UV Unwrap · PBR Node Graph (Worker 4K) · Layered 3D Paint · Map Baker
+          Texture Studio v0.3.4 · UV Unwrap · PBR Node Graph (Worker 4K) · Layered 3D Paint · Map Baker
         </div>
       </div>
 

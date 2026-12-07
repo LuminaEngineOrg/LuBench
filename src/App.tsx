@@ -373,7 +373,7 @@ export const App: React.FC = () => {
             <Settings size={13} />
             {mcpRunning && <span className="status-dot on" />}
           </button>
-          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>v0.3.3</span>
+          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>v0.3.4</span>
         </div>
       </header>
 
