@@ -55,6 +55,7 @@ export const TextureWorkspace: React.FC = () => {
   const [subTab, setSubTab] = useState<TextureSubTab>('graph');
   const active = textures.find((t) => t.id === activeTextureId) ?? textures[0];
   const paintCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const regenTimerRef = useRef<number | null>(null);
   const [painting, setPainting] = useState(false);
   const [brushColor, setBrushColor] = useState('#ffffff');
   const [brushSize, setBrushSize] = useState(10);
@@ -80,16 +81,26 @@ export const TextureWorkspace: React.FC = () => {
   const regenerate = (patch: Partial<TextureAsset>) => {
     if (!active) return;
     const merged = { ...active, ...patch };
-    const maps = generateTextureMaps({
-      pattern: merged.pattern,
-      size: merged.size,
-      colorA: merged.colorA,
-      colorB: merged.colorB,
-      scale: merged.scale,
-      seed: merged.seed,
-      normalStrength: merged.normalStrength,
-    });
-    updateTexture(active.id, { ...patch, ...maps });
+    // Apply lightweight parameter state immediately so sliders never stutter
+    updateTexture(active.id, patch);
+
+    if (regenTimerRef.current !== null) {
+      window.clearTimeout(regenTimerRef.current);
+    }
+    const targetId = active.id;
+    regenTimerRef.current = window.setTimeout(() => {
+      const maps = generateTextureMaps({
+        pattern: merged.pattern,
+        size: merged.size,
+        colorA: merged.colorA,
+        colorB: merged.colorB,
+        scale: merged.scale,
+        seed: merged.seed,
+        normalStrength: merged.normalStrength,
+      });
+      updateTexture(targetId, maps);
+      regenTimerRef.current = null;
+    }, merged.size >= 512 ? 90 : 35);
   };
 
   const paintAt = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -411,7 +422,7 @@ export const TextureWorkspace: React.FC = () => {
             whiteSpace: 'nowrap',
           }}
         >
-          Texture Studio v0.3.1 · UV Unwrap · PBR Node Graph (up to 4K) · Layered 3D Paint · Map Baker
+          Texture Studio v0.3.2 · UV Unwrap · PBR Node Graph (Worker 4K) · Layered 3D Paint · Map Baker
         </div>
       </div>
 

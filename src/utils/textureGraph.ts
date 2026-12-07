@@ -67,6 +67,35 @@ export interface EvaluatedPBRChannels {
   nodePreviews: Record<string, string>;
 }
 
+export interface RawChannelBuffers {
+  size: number;
+  thumbSize: number;
+  albedo: Uint8ClampedArray;
+  normal: Uint8ClampedArray;
+  roughness: Uint8ClampedArray;
+  metalness: Uint8ClampedArray;
+  ao: Uint8ClampedArray;
+  height: Uint8ClampedArray;
+  emissive: Uint8ClampedArray;
+  nodeThumbs: Record<string, Uint8ClampedArray>;
+  elapsedMs: number;
+}
+
+/**
+ * Returns a deterministic signature of graph topology + node parameters ONLY
+ * (ignores node x/y layout positions, labels, and graph name so dragging nodes costs 0ms!).
+ */
+export function getGraphContentSignature(graph: TextureGraphData): string {
+  const nPart = graph.nodes
+    .map((n) => `${n.id}:${n.type}:${JSON.stringify(n.params)}`)
+    .join('|');
+  const ePart = graph.edges
+    .map((e) => `${e.fromNodeId}.${e.fromPort}>${e.toNodeId}.${e.toPort}`)
+    .sort()
+    .join('|');
+  return `${nPart}##${ePart}`;
+}
+
 export const TEXTURE_NODE_DEFS: Record<TextureNodeType, TextureNodeDef> = {
   perlin: {
     type: 'perlin',
@@ -252,22 +281,47 @@ function hexToRgb01(hex: string): [number, number, number] {
   return [((num >> 16) & 255) / 255, ((num >> 8) & 255) / 255, (num & 255) / 255];
 }
 
+const GRAD_LUT_SIZE = 256;
+const GRAD_COS = new Float32Array(GRAD_LUT_SIZE);
+const GRAD_SIN = new Float32Array(GRAD_LUT_SIZE);
+for (let i = 0; i < GRAD_LUT_SIZE; i++) {
+  const ang = (i / GRAD_LUT_SIZE) * Math.PI * 2;
+  GRAD_COS[i] = Math.cos(ang);
+  GRAD_SIN[i] = Math.sin(ang);
+}
+
+function hash2Byte(ix: number, iy: number, seed: number): number {
+  let n = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(seed, 1442695041);
+  n = Math.imul(n ^ (n >>> 13), 1274126177);
+  return ((n ^ (n >>> 16)) >>> 24) & 255;
+}
+
 function hash2Int(ix: number, iy: number, seed: number): number {
   let n = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(seed, 1442695041);
-  n = (n ^ (n >>> 13)) * 1274126177;
+  n = Math.imul(n ^ (n >>> 13), 1274126177);
   n = n ^ (n >>> 16);
   return (n >>> 0) / 4294967295;
 }
 
 function modInt(n: number, m: number): number {
-  return ((n % m) + m) % m;
+  const r = n % m;
+  return r < 0 ? r + m : r;
 }
 
 function periodicGradDot(ix: number, iy: number, period: number, dx: number, dy: number, seed: number): number {
-  const wx = modInt(ix, period);
-  const wy = modInt(iy, period);
-  const angle = hash2Int(wx, wy, seed) * Math.PI * 2;
-  return Math.cos(angle) * dx + Math.sin(angle) * dy;
+  const wx = ix >= 0 ? ix % period : ((ix % period) + period) % period;
+  const wy = iy >= 0 ? iy % period : ((iy % period) + period) % period;
+  const gi = hash2Byte(wx, wy, seed);
+  return GRAD_COS[gi] * dx + GRAD_SIN[gi] * dy;
+}
+
+function extractLuminanceGrid(src: PixelBuffer, size: number): Float32Array {
+  const count = size * size;
+  const lum = new Float32Array(count);
+  for (let i = 0, s = 0; i < count; i++, s += 4) {
+    lum[i] = src[s] * 0.299 + src[s + 1] * 0.587 + src[s + 2] * 0.114;
+  }
+  return lum;
 }
 
 function periodicPerlin(u: number, v: number, period: number, seed: number): number {
@@ -725,22 +779,26 @@ function evalNode(
     case 'heightToNormal': {
       const src = inputs.src ?? makeSolidBuffer(size, 0.5, 0.5, 0.5);
       const strength = Number(p.strength ?? 3.0);
-      const flipY = Boolean(p.flipY ?? false);
-      const hAt = (x: number, y: number) => luminanceAt(src, (modInt(y, size) * size + modInt(x, size)) * 4);
+      const flipSign = Boolean(p.flipY ?? false) ? -strength : strength;
+      const lum = extractLuminanceGrid(src, size);
 
       for (let y = 0; y < size; y++) {
+        const ym = (y === 0 ? size - 1 : y - 1) * size;
+        const yc = y * size;
+        const yp = (y === size - 1 ? 0 : y + 1) * size;
         for (let x = 0; x < size; x++) {
-          const tl = hAt(x - 1, y - 1), t = hAt(x, y - 1), tr = hAt(x + 1, y - 1);
-          const l = hAt(x - 1, y), r = hAt(x + 1, y);
-          const bl = hAt(x - 1, y + 1), b = hAt(x, y + 1), br = hAt(x + 1, y + 1);
+          const xm = x === 0 ? size - 1 : x - 1;
+          const xp = x === size - 1 ? 0 : x + 1;
+          const tl = lum[ym + xm], t = lum[ym + x], tr = lum[ym + xp];
+          const l = lum[yc + xm], r = lum[yc + xp];
+          const bl = lum[yp + xm], b = lum[yp + x], br = lum[yp + xp];
           const dx = (tr + 2 * r + br - (tl + 2 * l + bl)) * strength;
-          const dy = (bl + 2 * b + br - (tl + 2 * t + tr)) * strength * (flipY ? -1 : 1);
-          const dz = 1.0;
-          const len = Math.hypot(dx, dy, dz) || 1;
-          const idx = (y * size + x) * 4;
-          out[idx] = (-dx / len) * 0.5 + 0.5;
-          out[idx + 1] = (-dy / len) * 0.5 + 0.5;
-          out[idx + 2] = (dz / len) * 0.5 + 0.5;
+          const dy = (bl + 2 * b + br - (tl + 2 * t + tr)) * flipSign;
+          const invLen = 0.5 / (Math.sqrt(dx * dx + dy * dy + 1) || 1);
+          const idx = (yc + x) * 4;
+          out[idx] = -dx * invLen + 0.5;
+          out[idx + 1] = -dy * invLen + 0.5;
+          out[idx + 2] = invLen + 0.5;
           out[idx + 3] = 1;
         }
       }
@@ -751,15 +809,19 @@ function evalNode(
       const src = inputs.src ?? makeSolidBuffer(size, 0.5, 0.5, 0.5);
       const strength = Number(p.strength ?? 3.2);
       const rad = Math.max(1, Math.min(8, Math.round(Number(p.radius ?? 1) * (size / 256))));
-      const hAt = (x: number, y: number) => luminanceAt(src, (modInt(y, size) * size + modInt(x, size)) * 4);
+      const lum = extractLuminanceGrid(src, size);
 
       for (let y = 0; y < size; y++) {
+        const ym = modInt(y - rad, size) * size;
+        const yc = y * size;
+        const yp = modInt(y + rad, size) * size;
         for (let x = 0; x < size; x++) {
-          const c = hAt(x, y);
-          const avg =
-            (hAt(x - rad, y) + hAt(x + rad, y) + hAt(x, y - rad) + hAt(x, y + rad)) * 0.25;
+          const xm = modInt(x - rad, size);
+          const xp = modInt(x + rad, size);
+          const c = lum[yc + x];
+          const avg = (lum[yc + xm] + lum[yc + xp] + lum[ym + x] + lum[yp + x]) * 0.25;
           const curv = clamp01(0.5 + (c - avg) * strength);
-          const idx = (y * size + x) * 4;
+          const idx = (yc + x) * 4;
           out[idx] = curv;
           out[idx + 1] = curv;
           out[idx + 2] = curv;
@@ -773,32 +835,53 @@ function evalNode(
       const src = inputs.src ?? makeSolidBuffer(size, 0.5, 0.5, 0.5);
       const radius = Math.max(2, Math.min(20, Math.round(Number(p.radius ?? 6) * (size / 256))));
       const intensity = Number(p.intensity ?? 1.6);
+      const lum = extractLuminanceGrid(src, size);
       const dirs = 8;
       const steps = 4;
-      const hAt = (x: number, y: number) => luminanceAt(src, (modInt(y, size) * size + modInt(x, size)) * 4);
 
+      // Precompute integer sample offsets & inverse distance weights outside pixel loop
+      const offX = new Int32Array(dirs * steps);
+      const offY = new Int32Array(dirs * steps);
+      const invW = new Float32Array(steps);
+      for (let s = 0; s < steps; s++) {
+        invW[s] = 1 / ((s + 1) / steps + 0.35);
+      }
+      for (let d = 0; d < dirs; d++) {
+        const ang = (d / dirs) * Math.PI * 2;
+        const cx = Math.cos(ang);
+        const cy = Math.sin(ang);
+        for (let s = 0; s < steps; s++) {
+          const dist = ((s + 1) / steps) * radius;
+          offX[d * steps + s] = Math.round(cx * dist);
+          offY[d * steps + s] = Math.round(cy * dist);
+        }
+      }
+
+      const invDirs = 1 / dirs;
       for (let y = 0; y < size; y++) {
+        const rowOff = y * size;
         for (let x = 0; x < size; x++) {
-          const h0 = hAt(x, y);
+          const h0 = lum[rowOff + x];
           let occ = 0;
           for (let d = 0; d < dirs; d++) {
-            const ang = (d / dirs) * Math.PI * 2;
-            const cx = Math.cos(ang);
-            const cy = Math.sin(ang);
+            const base = d * steps;
             let maxHorizon = 0;
-            for (let s = 1; s <= steps; s++) {
-              const dist = (s / steps) * radius;
-              const hs = hAt(Math.round(x + cx * dist), Math.round(y + cy * dist));
-              const diff = hs - h0;
+            for (let s = 0; s < steps; s++) {
+              let sx = x + offX[base + s];
+              if (sx < 0) sx += size; else if (sx >= size) sx -= size;
+              let sy = y + offY[base + s];
+              if (sy < 0) sy += size; else if (sy >= size) sy -= size;
+              const diff = lum[sy * size + sx] - h0;
               if (diff > 0) {
-                const elev = diff / (dist / radius + 0.35);
+                const elev = diff * invW[s];
                 if (elev > maxHorizon) maxHorizon = elev;
               }
             }
-            occ += Math.min(1, maxHorizon * intensity);
+            const dirOcc = maxHorizon * intensity;
+            occ += dirOcc > 1 ? 1 : dirOcc;
           }
-          const ao = clamp01(1 - occ / dirs);
-          const idx = (y * size + x) * 4;
+          const ao = clamp01(1 - occ * invDirs);
+          const idx = (rowOff + x) * 4;
           out[idx] = ao;
           out[idx + 1] = ao;
           out[idx + 2] = ao;
@@ -813,60 +896,148 @@ function evalNode(
   }
 }
 
-function bufferToDataUrl(buf: PixelBuffer, size: number): string {
+function floatBufferToRgba(buf: PixelBuffer, size: number): Uint8ClampedArray {
+  const rgba = new Uint8ClampedArray(size * size * 4);
+  for (let i = 0; i < rgba.length; i += 4) {
+    const r = buf[i];
+    const g = buf[i + 1];
+    const b = buf[i + 2];
+    rgba[i] = r <= 0 ? 0 : r >= 1 ? 255 : (r * 255 + 0.5) | 0;
+    rgba[i + 1] = g <= 0 ? 0 : g >= 1 ? 255 : (g * 255 + 0.5) | 0;
+    rgba[i + 2] = b <= 0 ? 0 : b >= 1 ? 255 : (b * 255 + 0.5) | 0;
+    rgba[i + 3] = 255;
+  }
+  return rgba;
+}
+
+function downsampleToThumbRgba(buf: PixelBuffer, size: number, thumbSize: number): Uint8ClampedArray {
+  if (thumbSize >= size) return floatBufferToRgba(buf, size);
+  const rgba = new Uint8ClampedArray(thumbSize * thumbSize * 4);
+  const ratio = size / thumbSize;
+  for (let y = 0; y < thumbSize; y++) {
+    const sy = ((y * ratio) | 0) * size;
+    for (let x = 0; x < thumbSize; x++) {
+      const si = (sy + ((x * ratio) | 0)) * 4;
+      const di = (y * thumbSize + x) * 4;
+      const r = buf[si], g = buf[si + 1], b = buf[si + 2];
+      rgba[di] = r <= 0 ? 0 : r >= 1 ? 255 : (r * 255 + 0.5) | 0;
+      rgba[di + 1] = g <= 0 ? 0 : g >= 1 ? 255 : (g * 255 + 0.5) | 0;
+      rgba[di + 2] = b <= 0 ? 0 : b >= 1 ? 255 : (b * 255 + 0.5) | 0;
+      rgba[di + 3] = 255;
+    }
+  }
+  return rgba;
+}
+
+export function rgbaBufferToDataUrl(rgba: Uint8ClampedArray, size: number): string {
   if (typeof document === 'undefined') return '';
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
   const img = ctx.createImageData(size, size);
-  for (let i = 0; i < buf.length; i += 4) {
-    img.data[i] = Math.round(clamp01(buf[i]) * 255);
-    img.data[i + 1] = Math.round(clamp01(buf[i + 1]) * 255);
-    img.data[i + 2] = Math.round(clamp01(buf[i + 2]) * 255);
-    img.data[i + 3] = 255;
-  }
+  img.data.set(rgba);
   ctx.putImageData(img, 0, 0);
   return canvas.toDataURL('image/png');
 }
 
 /**
- * Evaluates a TextureGraphData DAG and outputs all 7 PBR channels + per-node thumbnails.
+ * Incremental LRU node buffer cache so tweaking a downstream node reuses all unchanged upstream nodes in 0ms!
  */
-export function evaluateTextureGraph(
+export class TextureGraphCache {
+  private map = new Map<string, PixelBuffer>();
+  private maxEntries: number;
+
+  constructor(maxEntries = 48) {
+    this.maxEntries = maxEntries;
+  }
+
+  get(key: string): PixelBuffer | undefined {
+    const v = this.map.get(key);
+    if (v) {
+      this.map.delete(key);
+      this.map.set(key, v);
+    }
+    return v;
+  }
+
+  set(key: string, buf: PixelBuffer) {
+    if (this.map.has(key)) this.map.delete(key);
+    this.map.set(key, buf);
+    while (this.map.size > this.maxEntries) {
+      const firstKey = this.map.keys().next().value;
+      if (firstKey !== undefined) this.map.delete(firstKey);
+      else break;
+    }
+  }
+
+  clear() {
+    this.map.clear();
+  }
+}
+
+/**
+ * DOM-free fast evaluator (runs inside Web Worker or main thread) returning raw RGBA Uint8ClampedArrays.
+ */
+export function evaluateTextureGraphRaw(
   graph: TextureGraphData,
-  size = 256,
-  includeNodePreviews = true
-): EvaluatedPBRChannels {
+  size = 128,
+  includeThumbs = true,
+  persistentCache?: TextureGraphCache,
+  onProgress?: (percent: number, nodeLabel: string) => void
+): RawChannelBuffers {
+  const t0 = performance.now();
   const nodeMap = new Map<string, TextureGraphNode>();
   for (const n of graph.nodes) nodeMap.set(n.id, n);
 
-  const cache = new Map<string, PixelBuffer>();
+  const localCache = new Map<string, { buf: PixelBuffer; hash: string }>();
   const visiting = new Set<string>();
+  const nonOutputCount = Math.max(1, graph.nodes.filter((n) => n.type !== 'output').length);
+  let evaluatedCount = 0;
 
-  const computeNode = (nodeId: string): PixelBuffer => {
-    const existing = cache.get(nodeId);
+  const computeNode = (nodeId: string): { buf: PixelBuffer; hash: string } => {
+    const existing = localCache.get(nodeId);
     if (existing) return existing;
-    if (visiting.has(nodeId)) return makeSolidBuffer(size, 0.5, 0.5, 0.5);
+    if (visiting.has(nodeId)) {
+      return { buf: makeSolidBuffer(size, 0.5, 0.5, 0.5), hash: `cycle_${size}` };
+    }
     visiting.add(nodeId);
 
     const node = nodeMap.get(nodeId);
-    if (!node) return makeSolidBuffer(size, 0.5, 0.5, 0.5);
-
-    const inputBuffers: Record<string, PixelBuffer | undefined> = {};
-    for (const edge of graph.edges) {
-      if (edge.toNodeId === nodeId) {
-        inputBuffers[edge.toPort] = computeNode(edge.fromNodeId);
-      }
+    if (!node) {
+      visiting.delete(nodeId);
+      return { buf: makeSolidBuffer(size, 0.5, 0.5, 0.5), hash: `missing_${size}` };
     }
 
-    const buf = evalNode(node, size, inputBuffers);
-    cache.set(nodeId, buf);
+    const inputBuffers: Record<string, PixelBuffer | undefined> = {};
+    const inputHashParts: string[] = [];
+    for (const edge of graph.edges) {
+      if (edge.toNodeId === nodeId) {
+        const res = computeNode(edge.fromNodeId);
+        inputBuffers[edge.toPort] = res.buf;
+        inputHashParts.push(`${edge.toPort}=${res.hash}`);
+      }
+    }
+    inputHashParts.sort();
+    const contentHash = `${size}|${node.type}|${JSON.stringify(node.params)}|${inputHashParts.join(',')}`;
+
+    let buf = persistentCache?.get(contentHash);
+    if (!buf) {
+      buf = evalNode(node, size, inputBuffers);
+      persistentCache?.set(contentHash, buf);
+    }
+
+    evaluatedCount++;
+    if (onProgress) {
+      onProgress(Math.min(95, Math.round((evaluatedCount / nonOutputCount) * 90)), node.label);
+    }
+
+    const entry = { buf, hash: contentHash };
+    localCache.set(nodeId, entry);
     visiting.delete(nodeId);
-    return buf;
+    return entry;
   };
 
-  // Evaluate all nodes (so previews update even for unlinked nodes when desired)
   for (const n of graph.nodes) {
     if (n.type !== 'output') {
       computeNode(n.id);
@@ -877,7 +1048,7 @@ export function evaluateTextureGraph(
   const getOutInput = (port: string): PixelBuffer | undefined => {
     if (!outNode) return undefined;
     const edge = graph.edges.find((e) => e.toNodeId === outNode.id && e.toPort === port);
-    return edge ? computeNode(edge.fromNodeId) : undefined;
+    return edge ? computeNode(edge.fromNodeId).buf : undefined;
   };
 
   const heightBuf = getOutInput('height') ?? makeSolidBuffer(size, 0.5, 0.5, 0.5);
@@ -888,45 +1059,59 @@ export function evaluateTextureGraph(
   const aoBuf = getOutInput('ao') ?? makeSolidBuffer(size, 1.0, 1.0, 1.0);
   const emissiveBuf = getOutInput('emissive') ?? makeSolidBuffer(size, 0.0, 0.0, 0.0);
 
-  const nodePreviews: Record<string, string> = {};
-  if (includeNodePreviews) {
-    // Render lightweight thumbnails at max 96px for snappy UI
-    const thumbSize = Math.min(96, size);
+  const thumbSize = Math.min(64, size);
+  const nodeThumbs: Record<string, Uint8ClampedArray> = {};
+  if (includeThumbs) {
     for (const n of graph.nodes) {
       if (n.type === 'output') continue;
-      const buf = cache.get(n.id);
-      if (!buf) continue;
-      if (thumbSize === size) {
-        nodePreviews[n.id] = bufferToDataUrl(buf, size);
-      } else {
-        // Downsample fast
-        const small = new Float32Array(thumbSize * thumbSize * 4);
-        for (let y = 0; y < thumbSize; y++) {
-          const sy = Math.floor((y / thumbSize) * size);
-          for (let x = 0; x < thumbSize; x++) {
-            const sx = Math.floor((x / thumbSize) * size);
-            const si = (sy * size + sx) * 4;
-            const di = (y * thumbSize + x) * 4;
-            small[di] = buf[si];
-            small[di + 1] = buf[si + 1];
-            small[di + 2] = buf[si + 2];
-            small[di + 3] = 1;
-          }
-        }
-        nodePreviews[n.id] = bufferToDataUrl(small, thumbSize);
+      const entry = localCache.get(n.id);
+      if (entry) {
+        nodeThumbs[n.id] = downsampleToThumbRgba(entry.buf, size, thumbSize);
       }
     }
   }
 
+  if (onProgress) onProgress(100, 'Done');
+
   return {
     size,
-    albedoDataUrl: bufferToDataUrl(albedoBuf, size),
-    normalDataUrl: bufferToDataUrl(normalBuf, size),
-    roughnessDataUrl: bufferToDataUrl(roughBuf, size),
-    metalnessDataUrl: bufferToDataUrl(metalBuf, size),
-    aoDataUrl: bufferToDataUrl(aoBuf, size),
-    heightDataUrl: bufferToDataUrl(heightBuf, size),
-    emissiveDataUrl: bufferToDataUrl(emissiveBuf, size),
+    thumbSize,
+    albedo: floatBufferToRgba(albedoBuf, size),
+    normal: floatBufferToRgba(normalBuf, size),
+    roughness: floatBufferToRgba(roughBuf, size),
+    metalness: floatBufferToRgba(metalBuf, size),
+    ao: floatBufferToRgba(aoBuf, size),
+    height: floatBufferToRgba(heightBuf, size),
+    emissive: floatBufferToRgba(emissiveBuf, size),
+    nodeThumbs,
+    elapsedMs: Math.round(performance.now() - t0),
+  };
+}
+
+/**
+ * Evaluates a TextureGraphData DAG and outputs all 7 PBR channels as PNG data URLs.
+ */
+export function evaluateTextureGraph(
+  graph: TextureGraphData,
+  size = 256,
+  includeNodePreviews = true
+): EvaluatedPBRChannels {
+  const raw = evaluateTextureGraphRaw(graph, size, includeNodePreviews);
+  const nodePreviews: Record<string, string> = {};
+  if (includeNodePreviews) {
+    for (const [id, thumb] of Object.entries(raw.nodeThumbs)) {
+      nodePreviews[id] = rgbaBufferToDataUrl(thumb, raw.thumbSize);
+    }
+  }
+  return {
+    size,
+    albedoDataUrl: rgbaBufferToDataUrl(raw.albedo, size),
+    normalDataUrl: rgbaBufferToDataUrl(raw.normal, size),
+    roughnessDataUrl: rgbaBufferToDataUrl(raw.roughness, size),
+    metalnessDataUrl: rgbaBufferToDataUrl(raw.metalness, size),
+    aoDataUrl: rgbaBufferToDataUrl(raw.ao, size),
+    heightDataUrl: rgbaBufferToDataUrl(raw.height, size),
+    emissiveDataUrl: rgbaBufferToDataUrl(raw.emissive, size),
     nodePreviews,
   };
 }

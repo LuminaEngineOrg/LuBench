@@ -241,6 +241,27 @@ export const Texture3DPaintPanel: React.FC = () => {
     }
   };
 
+  const compositeActiveChannelOnly = () => {
+    const st = stateRef.current;
+    if (st.editingMask) {
+      compositeAllLayers();
+      return;
+    }
+    if (st.channel === 'albedo') {
+      compositeChannel(compAlbedoRef.current, '#ffffff', (l) => l.albedoCanvas);
+      if (texAlbedoRef.current) texAlbedoRef.current.needsUpdate = true;
+    } else if (st.channel === 'roughness') {
+      compositeChannel(compRoughRef.current, '#888888', (l) => l.roughnessCanvas);
+      if (texRoughRef.current) texRoughRef.current.needsUpdate = true;
+    } else if (st.channel === 'metalness') {
+      compositeChannel(compMetalRef.current, '#000000', (l) => l.metalnessCanvas);
+      if (texMetalRef.current) texMetalRef.current.needsUpdate = true;
+    } else {
+      compositeChannel(compEmissiveRef.current, '#000000', (l) => l.emissiveCanvas);
+      if (texEmissiveRef.current) texEmissiveRef.current.needsUpdate = true;
+    }
+  };
+
   const compositeAllLayers = () => {
     compositeChannel(compAlbedoRef.current, '#ffffff', (l) => l.albedoCanvas);
     compositeChannel(compRoughRef.current, '#888888', (l) => l.roughnessCanvas);
@@ -461,7 +482,7 @@ export const Texture3DPaintPanel: React.FC = () => {
         }
       }
 
-      compositeAllLayers();
+      compositeActiveChannelOnly();
     };
 
     const onDown = (ev: PointerEvent) => {

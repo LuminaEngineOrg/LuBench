@@ -13,14 +13,19 @@ import {
 import { useStudioStore } from '../../store/useStudioStore';
 import { ResizableLayout } from '../../components/ResizableLayout';
 import {
-  evaluateTextureGraph,
+  getGraphContentSignature,
+  rgbaBufferToDataUrl,
   TEXTURE_GRAPH_PRESETS,
   TEXTURE_NODE_DEFS,
-  type EvaluatedPBRChannels,
+  type RawChannelBuffers,
   type TextureGraphData,
   type TextureGraphNode,
   type TextureNodeType,
 } from '../../utils/textureGraph';
+import type {
+  GraphWorkerMessage,
+  GraphWorkerRequest,
+} from '../../utils/textureGraphWorker';
 
 const NODE_WIDTH = 178;
 const PORT_START_Y = 44;
@@ -28,15 +33,53 @@ const PORT_ROW_H = 22;
 
 type ChannelKey = 'albedo' | 'normal' | 'roughness' | 'metalness' | 'ao' | 'height' | 'emissive';
 
-const CHANNELS: { key: ChannelKey; label: string; field: keyof EvaluatedPBRChannels }[] = [
-  { key: 'albedo', label: 'Albedo', field: 'albedoDataUrl' },
-  { key: 'normal', label: 'Normal', field: 'normalDataUrl' },
-  { key: 'roughness', label: 'Roughness', field: 'roughnessDataUrl' },
-  { key: 'metalness', label: 'Metalness', field: 'metalnessDataUrl' },
-  { key: 'ao', label: 'AO', field: 'aoDataUrl' },
-  { key: 'height', label: 'Height', field: 'heightDataUrl' },
-  { key: 'emissive', label: 'Emissive', field: 'emissiveDataUrl' },
+const CHANNELS: { key: ChannelKey; label: string }[] = [
+  { key: 'albedo', label: 'Albedo' },
+  { key: 'normal', label: 'Normal' },
+  { key: 'roughness', label: 'Roughness' },
+  { key: 'metalness', label: 'Metalness' },
+  { key: 'ao', label: 'AO' },
+  { key: 'height', label: 'Height' },
+  { key: 'emissive', label: 'Emissive' },
 ];
+
+/**
+ * Lightweight zero-PNG-encode Canvas preview component (paints Uint8ClampedArray in <0.1ms).
+ */
+const RgbaCanvas: React.FC<{
+  rgba: Uint8ClampedArray | undefined;
+  size: number;
+  tile2x2?: boolean;
+  style?: React.CSSProperties;
+}> = React.memo(({ rgba, size, tile2x2 = false, style }) => {
+  const ref = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = ref.current;
+    if (!canvas || !rgba || size <= 0) return;
+    const targetW = tile2x2 ? size * 2 : size;
+    if (canvas.width !== targetW || canvas.height !== targetW) {
+      canvas.width = targetW;
+      canvas.height = targetW;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const img = ctx.createImageData(size, size);
+    img.data.set(rgba);
+
+    if (!tile2x2) {
+      ctx.putImageData(img, 0, 0);
+    } else {
+      ctx.putImageData(img, 0, 0);
+      ctx.putImageData(img, size, 0);
+      ctx.putImageData(img, 0, size);
+      ctx.putImageData(img, size, size);
+    }
+  }, [rgba, size, tile2x2]);
+
+  return <canvas ref={ref} style={style} />;
+});
 
 export const TextureNodeGraphPanel: React.FC = () => {
   const {
@@ -56,7 +99,10 @@ export const TextureNodeGraphPanel: React.FC = () => {
   const [previewChannel, setPreviewChannel] = useState<ChannelKey>('albedo');
   const [tile2x2, setTile2x2] = useState(false);
   const [exportRes, setExportRes] = useState(1024);
+
+  const [previewData, setPreviewData] = useState<RawChannelBuffers | null>(null);
   const [bakingRes, setBakingRes] = useState(false);
+  const [bakeProgress, setBakeProgress] = useState<{ percent: number; label: string } | null>(null);
 
   const [pan, setPan] = useState({ x: 24, y: 24 });
   const [zoom, setZoom] = useState(0.92);
@@ -69,11 +115,109 @@ export const TextureNodeGraphPanel: React.FC = () => {
     origY: number;
   } | null>(null);
 
-  // Fast interactive 192px evaluation whenever graph changes
-  const evaluated = useMemo<EvaluatedPBRChannels>(
-    () => evaluateTextureGraph(graph, 192, true),
-    [graph]
-  );
+  // Persistent Web Worker + job coalescing refs (NEVER blocks main UI thread!)
+  const workerRef = useRef<Worker | null>(null);
+  const jobIdRef = useRef(0);
+  const previewBusyRef = useRef(false);
+  const queuedPreviewRef = useRef<{ graph: TextureGraphData; size: number } | null>(null);
+  const refineTimerRef = useRef<number | null>(null);
+  const bakeResolverRef = useRef<{
+    jobId: number;
+    resolve: (res: RawChannelBuffers) => void;
+    reject: (err: Error) => void;
+  } | null>(null);
+
+  const graphRef = useRef(graph);
+  graphRef.current = graph;
+
+  // Content-only signature: dragging nodes / panning / renaming NEVER triggers re-evaluation!
+  const contentSignature = useMemo(() => getGraphContentSignature(graph), [graph]);
+
+  const dispatchPreviewJob = (g: TextureGraphData, size: number) => {
+    const w = workerRef.current;
+    if (!w) return;
+    if (previewBusyRef.current) {
+      queuedPreviewRef.current = { graph: g, size };
+      return;
+    }
+    previewBusyRef.current = true;
+    const req: GraphWorkerRequest = {
+      jobId: ++jobIdRef.current,
+      kind: 'preview',
+      graph: g,
+      size,
+      includeThumbs: true,
+    };
+    w.postMessage(req);
+  };
+
+  // Initialize dedicated Web Worker once on mount
+  useEffect(() => {
+    const worker = new Worker(
+      new URL('../../utils/textureGraphWorker.ts', import.meta.url),
+      { type: 'module' }
+    );
+    workerRef.current = worker;
+
+    worker.onmessage = (ev: MessageEvent<GraphWorkerMessage>) => {
+      const msg = ev.data;
+      if (msg.type === 'progress') {
+        setBakeProgress({ percent: msg.percent, label: msg.label });
+        return;
+      }
+      if (msg.type === 'result') {
+        if (msg.kind === 'preview') {
+          setPreviewData(msg.result);
+          previewBusyRef.current = false;
+          // If slider moved while worker was busy, immediately process ONLY the latest state
+          if (queuedPreviewRef.current) {
+            const next = queuedPreviewRef.current;
+            queuedPreviewRef.current = null;
+            dispatchPreviewJob(next.graph, next.size);
+          }
+        } else if (msg.kind === 'bake') {
+          if (bakeResolverRef.current && bakeResolverRef.current.jobId === msg.jobId) {
+            bakeResolverRef.current.resolve(msg.result);
+            bakeResolverRef.current = null;
+          }
+        }
+      }
+    };
+
+    worker.onerror = (err) => {
+      previewBusyRef.current = false;
+      if (bakeResolverRef.current) {
+        bakeResolverRef.current.reject(new Error(err.message || 'Worker evaluation failed'));
+        bakeResolverRef.current = null;
+      }
+    };
+
+    // Kick off initial fast preview + crisp refinement
+    dispatchPreviewJob(graphRef.current, 112);
+    refineTimerRef.current = window.setTimeout(() => {
+      dispatchPreviewJob(graphRef.current, 256);
+    }, 120);
+
+    return () => {
+      if (refineTimerRef.current !== null) window.clearTimeout(refineTimerRef.current);
+      worker.terminate();
+      workerRef.current = null;
+    };
+  }, []);
+
+  // Re-evaluate ONLY when topology or node params change (fast 112px live + crisp 256px settle!)
+  useEffect(() => {
+    if (!workerRef.current) return;
+    if (refineTimerRef.current !== null) {
+      window.clearTimeout(refineTimerRef.current);
+      refineTimerRef.current = null;
+    }
+    const snapshot = graphRef.current;
+    dispatchPreviewJob(snapshot, 112);
+    refineTimerRef.current = window.setTimeout(() => {
+      dispatchPreviewJob(graphRef.current, 256);
+    }, 150);
+  }, [contentSignature]);
 
   const selectedNode = graph.nodes.find((n) => n.id === selectedNodeId) ?? graph.nodes[0] ?? null;
   const activeTex = textures.find((t) => t.id === activeTextureId) ?? textures[0] ?? null;
@@ -169,7 +313,6 @@ export const TextureNodeGraphPanel: React.FC = () => {
       });
       setPendingFrom(null);
     } else {
-      // Disconnect existing edge on this input port
       setGraph((prev) => ({
         ...prev,
         edges: prev.edges.filter((e) => !(e.toNodeId === toNodeId && e.toPort === toPort)),
@@ -188,24 +331,41 @@ export const TextureNodeGraphPanel: React.FC = () => {
   };
 
   const bakeAtResolution = async (mode: 'update' | 'new' | 'apply') => {
-    if (bakingRes) return;
+    if (bakingRes || !workerRef.current) return;
     setBakingRes(true);
-    setStatusMessage(`Evaluating procedural PBR graph at ${exportRes}×${exportRes}...`);
-    await new Promise((r) => setTimeout(r, 30));
+    setBakeProgress({ percent: 4, label: `Starting ${exportRes}×${exportRes} bake...` });
+    setStatusMessage(`Evaluating procedural PBR graph at ${exportRes}×${exportRes} in background worker...`);
+
     try {
-      const full = evaluateTextureGraph(graph, exportRes, false);
+      const raw = await new Promise<RawChannelBuffers>((resolve, reject) => {
+        const jid = ++jobIdRef.current;
+        bakeResolverRef.current = { jobId: jid, resolve, reject };
+        const req: GraphWorkerRequest = {
+          jobId: jid,
+          kind: 'bake',
+          graph: graphRef.current,
+          size: exportRes,
+          includeThumbs: false,
+        };
+        workerRef.current!.postMessage(req);
+      });
+
+      setBakeProgress({ percent: 96, label: 'Encoding PNG channels...' });
+      await new Promise((r) => setTimeout(r, 15));
+
       const maps = {
-        albedoDataUrl: full.albedoDataUrl,
-        normalDataUrl: full.normalDataUrl,
-        roughnessDataUrl: full.roughnessDataUrl,
-        metalnessDataUrl: full.metalnessDataUrl,
-        aoDataUrl: full.aoDataUrl,
-        heightDataUrl: full.heightDataUrl,
-        emissiveDataUrl: full.emissiveDataUrl,
+        albedoDataUrl: rgbaBufferToDataUrl(raw.albedo, exportRes),
+        normalDataUrl: rgbaBufferToDataUrl(raw.normal, exportRes),
+        roughnessDataUrl: rgbaBufferToDataUrl(raw.roughness, exportRes),
+        metalnessDataUrl: rgbaBufferToDataUrl(raw.metalness, exportRes),
+        aoDataUrl: rgbaBufferToDataUrl(raw.ao, exportRes),
+        heightDataUrl: rgbaBufferToDataUrl(raw.height, exportRes),
+        emissiveDataUrl: rgbaBufferToDataUrl(raw.emissive, exportRes),
       };
+
       if (mode === 'update' && activeTex) {
         updateTexture(activeTex.id, { size: exportRes, ...maps }, true);
-        setStatusMessage(`Updated "${activeTex.name}" (${exportRes}×${exportRes}) from Node Graph`);
+        setStatusMessage(`Updated "${activeTex.name}" (${exportRes}×${exportRes}) in ${raw.elapsedMs}ms`);
       } else {
         createTextureFromMaps(
           graph.name || 'Procedural_PBR',
@@ -214,19 +374,21 @@ export const TextureNodeGraphPanel: React.FC = () => {
           mode === 'apply' ? selectedObjectId : null
         );
       }
+    } catch (err) {
+      setStatusMessage(`Bake failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBakingRes(false);
+      setBakeProgress(null);
     }
   };
 
-  const activePreviewUrl = String(
-    evaluated[CHANNELS.find((c) => c.key === previewChannel)?.field ?? 'albedoDataUrl'] ?? ''
-  );
+  const activePreviewRgba = previewData ? previewData[previewChannel] : undefined;
 
   const downloadActiveChannel = () => {
-    if (!activePreviewUrl) return;
+    if (!previewData || !activePreviewRgba) return;
+    const url = rgbaBufferToDataUrl(activePreviewRgba, previewData.size);
     const a = document.createElement('a');
-    a.href = activePreviewUrl;
+    a.href = url;
     a.download = `${graph.name}_${previewChannel}.png`;
     a.click();
   };
@@ -322,469 +484,515 @@ export const TextureNodeGraphPanel: React.FC = () => {
 
   const leftContent = (
     <>
-        <div>
-          <div className="section-title">Graph Presets</div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 6 }}>
-            {TEXTURE_GRAPH_PRESETS.map((pr) => (
-              <button
-                key={pr.id}
-                className="btn sm"
-                style={{ justifyContent: 'flex-start' }}
-                onClick={() => {
-                  const cloned: TextureGraphData = JSON.parse(JSON.stringify(pr.graph));
-                  setGraph(cloned);
-                  setSelectedNodeId(cloned.nodes[0]?.id ?? '');
-                  setPendingFrom(null);
-                  setStatusMessage(`Loaded Procedural Texture Graph preset "${pr.label}"`);
-                }}
-              >
-                <Sparkles size={12} /> {pr.label}
-              </button>
-            ))}
+      <div>
+        <div className="section-title">Graph Presets</div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 6 }}>
+          {TEXTURE_GRAPH_PRESETS.map((pr) => (
+            <button
+              key={pr.id}
+              className="btn sm"
+              style={{ justifyContent: 'flex-start' }}
+              onClick={() => {
+                const cloned: TextureGraphData = JSON.parse(JSON.stringify(pr.graph));
+                setGraph(cloned);
+                setSelectedNodeId(cloned.nodes[0]?.id ?? '');
+                setPendingFrom(null);
+                setStatusMessage(`Loaded Procedural Texture Graph preset "${pr.label}"`);
+              }}
+            >
+              <Sparkles size={12} /> {pr.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="divider" />
+
+      {(['Generator', 'Filter', 'PBR'] as const).map((cat) => (
+        <div key={cat}>
+          <div className="section-title">Add {cat} Node</div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 5 }}>
+            {Object.values(TEXTURE_NODE_DEFS)
+              .filter((d) => d.category === cat)
+              .map((d) => (
+                <button
+                  key={d.type}
+                  className="btn sm"
+                  style={{ justifyContent: 'flex-start' }}
+                  onClick={() => addNode(d.type)}
+                >
+                  <span
+                    style={{
+                      width: 8,
+                      height: 8,
+                      borderRadius: 99,
+                      background: d.color,
+                      display: 'inline-block',
+                      flexShrink: 0,
+                    }}
+                  />
+                  <Plus size={11} /> {d.label}
+                </button>
+              ))}
           </div>
         </div>
-
-        <div className="divider" />
-
-        {(['Generator', 'Filter', 'PBR'] as const).map((cat) => (
-          <div key={cat}>
-            <div className="section-title">Add {cat} Node</div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 5 }}>
-              {Object.values(TEXTURE_NODE_DEFS)
-                .filter((d) => d.category === cat)
-                .map((d) => (
-                  <button
-                    key={d.type}
-                    className="btn sm"
-                    style={{ justifyContent: 'flex-start' }}
-                    onClick={() => addNode(d.type)}
-                  >
-                    <span
-                      style={{
-                        width: 8,
-                        height: 8,
-                        borderRadius: 99,
-                        background: d.color,
-                        display: 'inline-block',
-                        flexShrink: 0,
-                      }}
-                    />
-                    <Plus size={11} /> {d.label}
-                  </button>
-                ))}
-            </div>
-          </div>
-        ))}
+      ))}
     </>
   );
 
   const centerContent = (
+    <div
+      style={{
+        position: 'relative',
+        width: '100%',
+        height: '100%',
+        overflow: 'hidden',
+        background: 'var(--bg-root)',
+        backgroundImage:
+          'radial-gradient(circle, rgba(128,145,175,0.22) 1px, transparent 1px)',
+        backgroundSize: `${Math.max(12, Math.round(22 * zoom))}px ${Math.max(12, Math.round(22 * zoom))}px`,
+        backgroundPosition: `${pan.x}px ${pan.y}px`,
+      }}
+      onPointerDown={(e) => {
+        if (e.target === e.currentTarget || (e.target as HTMLElement).tagName === 'svg') {
+          setPendingFrom(null);
+          dragRef.current = {
+            kind: 'pan',
+            startX: e.clientX,
+            startY: e.clientY,
+            origX: pan.x,
+            origY: pan.y,
+          };
+        }
+      }}
+      onWheel={(e) => {
+        e.preventDefault();
+        setZoom((z) => Math.max(0.35, Math.min(2.0, z * (e.deltaY > 0 ? 0.92 : 1.08))));
+      }}
+    >
       <div
         style={{
-          position: 'relative',
-          width: '100%',
-          height: '100%',
-          overflow: 'hidden',
-          background: 'var(--bg-root)',
-          backgroundImage:
-            'radial-gradient(circle, rgba(128,145,175,0.22) 1px, transparent 1px)',
-          backgroundSize: `${Math.max(12, Math.round(22 * zoom))}px ${Math.max(12, Math.round(22 * zoom))}px`,
-          backgroundPosition: `${pan.x}px ${pan.y}px`,
-        }}
-        onPointerDown={(e) => {
-          if (e.target === e.currentTarget || (e.target as HTMLElement).tagName === 'svg') {
-            setPendingFrom(null);
-            dragRef.current = {
-              kind: 'pan',
-              startX: e.clientX,
-              startY: e.clientY,
-              origX: pan.x,
-              origY: pan.y,
-            };
-          }
-        }}
-        onWheel={(e) => {
-          e.preventDefault();
-          setZoom((z) => Math.max(0.35, Math.min(2.0, z * (e.deltaY > 0 ? 0.92 : 1.08))));
+          position: 'absolute',
+          inset: 0,
+          transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+          transformOrigin: '0 0',
         }}
       >
-        <div
+        {/* Bezier Wires SVG */}
+        <svg
           style={{
             position: 'absolute',
-            inset: 0,
-            transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-            transformOrigin: '0 0',
+            inset: -2000,
+            width: 6000,
+            height: 6000,
+            pointerEvents: 'none',
+            overflow: 'visible',
           }}
         >
-          {/* Bezier Wires SVG */}
-          <svg
-            style={{
-              position: 'absolute',
-              inset: -2000,
-              width: 6000,
-              height: 6000,
-              pointerEvents: 'none',
-              overflow: 'visible',
-            }}
-          >
-            <g transform="translate(2000, 2000)">
-              {graph.edges.map((edge) => {
-                const fromN = graph.nodes.find((n) => n.id === edge.fromNodeId);
-                const toN = graph.nodes.find((n) => n.id === edge.toNodeId);
-                if (!fromN || !toN) return null;
-                const a = getPortCoords(fromN, 'out', edge.fromPort);
-                const b = getPortCoords(toN, 'in', edge.toPort);
-                const dx = Math.max(45, Math.abs(b.x - a.x) * 0.55);
-                const d = `M ${a.x} ${a.y} C ${a.x + dx} ${a.y}, ${b.x - dx} ${b.y}, ${b.x} ${b.y}`;
-                const strokeColor = TEXTURE_NODE_DEFS[fromN.type].color;
-                return (
-                  <path
-                    key={edge.id}
-                    d={d}
-                    fill="none"
-                    stroke={strokeColor}
-                    strokeWidth={2.4}
-                    strokeOpacity={0.85}
-                  />
-                );
-              })}
-            </g>
-          </svg>
+          <g transform="translate(2000, 2000)">
+            {graph.edges.map((edge) => {
+              const fromN = graph.nodes.find((n) => n.id === edge.fromNodeId);
+              const toN = graph.nodes.find((n) => n.id === edge.toNodeId);
+              if (!fromN || !toN) return null;
+              const a = getPortCoords(fromN, 'out', edge.fromPort);
+              const b = getPortCoords(toN, 'in', edge.toPort);
+              const dx = Math.max(45, Math.abs(b.x - a.x) * 0.55);
+              const d = `M ${a.x} ${a.y} C ${a.x + dx} ${a.y}, ${b.x - dx} ${b.y}, ${b.x} ${b.y}`;
+              const strokeColor = TEXTURE_NODE_DEFS[fromN.type].color;
+              return (
+                <path
+                  key={edge.id}
+                  d={d}
+                  fill="none"
+                  stroke={strokeColor}
+                  strokeWidth={2.4}
+                  strokeOpacity={0.85}
+                />
+              );
+            })}
+          </g>
+        </svg>
 
-          {/* Draggable Node Cards */}
-          {graph.nodes.map((node) => {
-            const def = TEXTURE_NODE_DEFS[node.type];
-            const isSel = node.id === selectedNodeId;
-            const thumb = evaluated.nodePreviews[node.id];
-            const rows = Math.max(def.inputs.length, def.outputs.length);
-            return (
+        {/* Draggable Node Cards (zero texture re-eval on drag!) */}
+        {graph.nodes.map((node) => {
+          const def = TEXTURE_NODE_DEFS[node.type];
+          const isSel = node.id === selectedNodeId;
+          const thumbRgba = previewData?.nodeThumbs[node.id];
+          const rows = Math.max(def.inputs.length, def.outputs.length);
+          return (
+            <div
+              key={node.id}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                setSelectedNodeId(node.id);
+                dragRef.current = {
+                  kind: 'node',
+                  nodeId: node.id,
+                  startX: e.clientX,
+                  startY: e.clientY,
+                  origX: node.x,
+                  origY: node.y,
+                };
+              }}
+              style={{
+                position: 'absolute',
+                left: node.x,
+                top: node.y,
+                width: NODE_WIDTH,
+                borderRadius: 8,
+                background: 'var(--bg-panel)',
+                border: `1.5px solid ${isSel ? 'var(--accent)' : 'var(--border-strong)'}`,
+                boxShadow: isSel ? '0 0 0 2px var(--accent-soft), var(--shadow-float)' : 'var(--shadow-float)',
+                overflow: 'visible',
+                cursor: 'grab',
+              }}
+            >
+              {/* Header */}
               <div
-                key={node.id}
-                onPointerDown={(e) => {
-                  e.stopPropagation();
-                  setSelectedNodeId(node.id);
-                  dragRef.current = {
-                    kind: 'node',
-                    nodeId: node.id,
-                    startX: e.clientX,
-                    startY: e.clientY,
-                    origX: node.x,
-                    origY: node.y,
-                  };
-                }}
                 style={{
-                  position: 'absolute',
-                  left: node.x,
-                  top: node.y,
-                  width: NODE_WIDTH,
-                  borderRadius: 8,
-                  background: 'var(--bg-panel)',
-                  border: `1.5px solid ${isSel ? 'var(--accent)' : 'var(--border-strong)'}`,
-                  boxShadow: isSel ? '0 0 0 2px var(--accent-soft), var(--shadow-float)' : 'var(--shadow-float)',
-                  overflow: 'visible',
-                  cursor: 'grab',
+                  padding: '6px 9px',
+                  borderRadius: '7px 7px 0 0',
+                  background: def.color,
+                  color: '#ffffff',
+                  fontWeight: 600,
+                  fontSize: 11,
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
                 }}
               >
-                {/* Header */}
-                <div
-                  style={{
-                    padding: '6px 9px',
-                    borderRadius: '7px 7px 0 0',
-                    background: def.color,
-                    color: '#ffffff',
-                    fontWeight: 600,
-                    fontSize: 11,
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                  }}
-                >
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {node.label}
-                  </span>
-                  <span style={{ opacity: 0.78, fontSize: 10 }}>{def.category}</span>
-                </div>
-
-                {/* Ports Area */}
-                <div style={{ position: 'relative', minHeight: Math.max(26, rows * PORT_ROW_H + 14), padding: '10px 0 6px' }}>
-                  {def.inputs.map((inp, idx) => {
-                    const connected = graph.edges.some(
-                      (e) => e.toNodeId === node.id && e.toPort === inp.id
-                    );
-                    return (
-                      <div
-                        key={inp.id}
-                        style={{
-                          position: 'absolute',
-                          left: 0,
-                          top: 10 + idx * PORT_ROW_H,
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 6,
-                          height: 16,
-                        }}
-                      >
-                        <button
-                          onPointerDown={(e) => e.stopPropagation()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleInputPortClick(node.id, inp.id);
-                          }}
-                          title={
-                            pendingFrom
-                              ? `Connect to ${inp.label}`
-                              : connected
-                              ? `Click to disconnect ${inp.label}`
-                              : `Input: ${inp.label}`
-                          }
-                          style={{
-                            width: 12,
-                            height: 12,
-                            marginLeft: -6,
-                            borderRadius: 99,
-                            border: '2px solid var(--bg-panel)',
-                            background: pendingFrom
-                              ? '#f59e0b'
-                              : connected
-                              ? '#3ddc97'
-                              : 'var(--border-strong)',
-                            cursor: 'pointer',
-                            padding: 0,
-                          }}
-                        />
-                        <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{inp.label}</span>
-                      </div>
-                    );
-                  })}
-
-                  {def.outputs.map((outp, idx) => {
-                    const isPending =
-                      pendingFrom?.nodeId === node.id && pendingFrom.port === outp.id;
-                    return (
-                      <div
-                        key={outp.id}
-                        style={{
-                          position: 'absolute',
-                          right: 0,
-                          top: 10 + idx * PORT_ROW_H,
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 6,
-                          height: 16,
-                        }}
-                      >
-                        <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{outp.label}</span>
-                        <button
-                          onPointerDown={(e) => e.stopPropagation()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setPendingFrom(
-                              isPending ? null : { nodeId: node.id, port: outp.id }
-                            );
-                          }}
-                          title={`Connect from ${outp.label}`}
-                          style={{
-                            width: 12,
-                            height: 12,
-                            marginRight: -6,
-                            borderRadius: 99,
-                            border: '2px solid var(--bg-panel)',
-                            background: isPending ? '#f59e0b' : def.color,
-                            cursor: 'pointer',
-                            padding: 0,
-                          }}
-                        />
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {/* Live Thumbnail */}
-                {thumb && (
-                  <div style={{ padding: '0 8px 8px' }}>
-                    <img
-                      src={thumb}
-                      alt={node.label}
-                      draggable={false}
-                      style={{
-                        width: '100%',
-                        height: 76,
-                        objectFit: 'cover',
-                        borderRadius: 5,
-                        border: '1px solid var(--border)',
-                        display: 'block',
-                      }}
-                    />
-                  </div>
-                )}
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {node.label}
+                </span>
+                <span style={{ opacity: 0.78, fontSize: 10 }}>{def.category}</span>
               </div>
-            );
-          })}
-        </div>
 
-        {/* Floating Zoom & Wiring Hint */}
-        <div
-          style={{
-            position: 'absolute',
-            top: 10,
-            left: 10,
-            display: 'flex',
-            gap: 6,
-            alignItems: 'center',
-            padding: '5px 8px',
-            borderRadius: 8,
-            background: 'var(--bg-toolbar)',
-            border: '1px solid var(--border)',
-            boxShadow: 'var(--shadow-float)',
+              {/* Ports Area */}
+              <div style={{ position: 'relative', minHeight: Math.max(26, rows * PORT_ROW_H + 14), padding: '10px 0 6px' }}>
+                {def.inputs.map((inp, idx) => {
+                  const connected = graph.edges.some(
+                    (e) => e.toNodeId === node.id && e.toPort === inp.id
+                  );
+                  return (
+                    <div
+                      key={inp.id}
+                      style={{
+                        position: 'absolute',
+                        left: 0,
+                        top: 10 + idx * PORT_ROW_H,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        height: 16,
+                      }}
+                    >
+                      <button
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleInputPortClick(node.id, inp.id);
+                        }}
+                        title={
+                          pendingFrom
+                            ? `Connect to ${inp.label}`
+                            : connected
+                            ? `Click to disconnect ${inp.label}`
+                            : `Input: ${inp.label}`
+                        }
+                        style={{
+                          width: 12,
+                          height: 12,
+                          marginLeft: -6,
+                          borderRadius: 99,
+                          border: '2px solid var(--bg-panel)',
+                          background: pendingFrom
+                            ? '#f59e0b'
+                            : connected
+                            ? '#3ddc97'
+                            : 'var(--border-strong)',
+                          cursor: 'pointer',
+                          padding: 0,
+                        }}
+                      />
+                      <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{inp.label}</span>
+                    </div>
+                  );
+                })}
+
+                {def.outputs.map((outp, idx) => {
+                  const isPending =
+                    pendingFrom?.nodeId === node.id && pendingFrom.port === outp.id;
+                  return (
+                    <div
+                      key={outp.id}
+                      style={{
+                        position: 'absolute',
+                        right: 0,
+                        top: 10 + idx * PORT_ROW_H,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        height: 16,
+                      }}
+                    >
+                      <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{outp.label}</span>
+                      <button
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setPendingFrom(
+                            isPending ? null : { nodeId: node.id, port: outp.id }
+                          );
+                        }}
+                        title={`Connect from ${outp.label}`}
+                        style={{
+                          width: 12,
+                          height: 12,
+                          marginRight: -6,
+                          borderRadius: 99,
+                          border: '2px solid var(--bg-panel)',
+                          background: isPending ? '#f59e0b' : def.color,
+                          cursor: 'pointer',
+                          padding: 0,
+                        }}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Zero-lag Canvas Thumbnail */}
+              {thumbRgba && previewData && (
+                <div style={{ padding: '0 8px 8px' }}>
+                  <RgbaCanvas
+                    rgba={thumbRgba}
+                    size={previewData.thumbSize}
+                    style={{
+                      width: '100%',
+                      height: 76,
+                      objectFit: 'cover',
+                      borderRadius: 5,
+                      border: '1px solid var(--border)',
+                      display: 'block',
+                      pointerEvents: 'none',
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Floating Zoom, Eval Speed & Wiring Hint */}
+      <div
+        style={{
+          position: 'absolute',
+          top: 10,
+          left: 10,
+          display: 'flex',
+          gap: 6,
+          alignItems: 'center',
+          padding: '5px 8px',
+          borderRadius: 8,
+          background: 'var(--bg-toolbar)',
+          border: '1px solid var(--border)',
+          boxShadow: 'var(--shadow-float)',
+        }}
+      >
+        <button className="btn sm" onClick={() => setZoom((z) => Math.min(2, z * 1.15))}>
+          <ZoomIn size={13} />
+        </button>
+        <button className="btn sm" onClick={() => setZoom((z) => Math.max(0.35, z * 0.85))}>
+          <ZoomOut size={13} />
+        </button>
+        <button
+          className="btn sm"
+          onClick={() => {
+            setPan({ x: 24, y: 24 });
+            setZoom(0.92);
           }}
         >
-          <button className="btn sm" onClick={() => setZoom((z) => Math.min(2, z * 1.15))}>
-            <ZoomIn size={13} />
-          </button>
-          <button className="btn sm" onClick={() => setZoom((z) => Math.max(0.35, z * 0.85))}>
-            <ZoomOut size={13} />
-          </button>
-          <button
-            className="btn sm"
-            onClick={() => {
-              setPan({ x: 24, y: 24 });
-              setZoom(0.92);
+          <RefreshCw size={13} />
+        </button>
+        {previewData && (
+          <span
+            style={{
+              fontSize: 10.5,
+              padding: '2px 6px',
+              borderRadius: 99,
+              background: 'var(--accent-soft)',
+              color: 'var(--accent-active-text)',
+              fontFamily: 'var(--font-mono)',
             }}
           >
-            <RefreshCw size={13} />
-          </button>
-          <span style={{ fontSize: 11, color: pendingFrom ? 'var(--accent-warn)' : 'var(--text-muted)', marginLeft: 4 }}>
-            {pendingFrom
-              ? 'Click any Input port to connect wire...'
-              : 'Click Output dot → Input dot to wire · Click Input dot alone to unplug'}
+            {previewData.elapsedMs}ms · {previewData.size}px
           </span>
-        </div>
+        )}
+        <span style={{ fontSize: 11, color: pendingFrom ? 'var(--accent-warn)' : 'var(--text-muted)', marginLeft: 2 }}>
+          {pendingFrom
+            ? 'Click any Input port to connect wire...'
+            : 'Output dot → Input dot to wire · Click Input dot to unplug'}
+        </span>
       </div>
+    </div>
   );
 
   const rightContent = (
     <>
-        <div>
-          <div className="field-row" style={{ marginBottom: 6 }}>
-            <span className="section-title">PBR Channel Preview</span>
-            <div style={{ display: 'flex', gap: 4 }}>
-              <button
-                className={`btn sm ${tile2x2 ? 'primary' : ''}`}
-                onClick={() => setTile2x2((v) => !v)}
-                title="Seamless 2×2 Tiling Check"
-              >
-                <Grid2x2 size={12} /> 2×2
-              </button>
-              <button className="btn sm" onClick={downloadActiveChannel} title="Download Channel PNG">
-                <Download size={12} />
-              </button>
-            </div>
-          </div>
-
-          <div
-            style={{
-              width: '100%',
-              aspectRatio: '1',
-              borderRadius: 8,
-              border: '1px solid var(--border)',
-              overflow: 'hidden',
-              backgroundImage: `url(${activePreviewUrl})`,
-              backgroundSize: tile2x2 ? '50% 50%' : '100% 100%',
-              backgroundRepeat: 'repeat',
-            }}
-          />
-
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 8 }}>
-            {CHANNELS.map((c) => (
-              <button
-                key={c.key}
-                className={`btn sm ${previewChannel === c.key ? 'primary' : ''}`}
-                onClick={() => setPreviewChannel(c.key)}
-              >
-                {c.label}
-              </button>
-            ))}
+      <div>
+        <div className="field-row" style={{ marginBottom: 6 }}>
+          <span className="section-title">PBR Channel Preview</span>
+          <div style={{ display: 'flex', gap: 4 }}>
+            <button
+              className={`btn sm ${tile2x2 ? 'primary' : ''}`}
+              onClick={() => setTile2x2((v) => !v)}
+              title="Seamless 2×2 Tiling Check"
+            >
+              <Grid2x2 size={12} /> 2×2
+            </button>
+            <button className="btn sm" onClick={downloadActiveChannel} title="Download Channel PNG">
+              <Download size={12} />
+            </button>
           </div>
         </div>
 
-        <div className="divider" />
+        <div
+          style={{
+            width: '100%',
+            aspectRatio: '1',
+            borderRadius: 8,
+            border: '1px solid var(--border)',
+            overflow: 'hidden',
+            background: 'var(--bg-input)',
+          }}
+        >
+          <RgbaCanvas
+            rgba={activePreviewRgba}
+            size={previewData?.size ?? 128}
+            tile2x2={tile2x2}
+            style={{ width: '100%', height: '100%', display: 'block' }}
+          />
+        </div>
 
-        {selectedNode && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 8 }}>
+          {CHANNELS.map((c) => (
+            <button
+              key={c.key}
+              className={`btn sm ${previewChannel === c.key ? 'primary' : ''}`}
+              onClick={() => setPreviewChannel(c.key)}
+            >
+              {c.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="divider" />
+
+      {selectedNode && (
+        <div>
+          <div className="field-row" style={{ marginBottom: 6 }}>
+            <span className="section-title">Node: {selectedNode.label}</span>
+            {selectedNode.type !== 'output' && (
+              <button className="btn sm danger" onClick={deleteSelectedNode} title="Delete Node">
+                <Trash2 size={12} />
+              </button>
+            )}
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <input
+              type="text"
+              value={selectedNode.label}
+              onChange={(e) => {
+                const lbl = e.target.value;
+                setGraph((prev) => ({
+                  ...prev,
+                  nodes: prev.nodes.map((n) => (n.id === selectedNode.id ? { ...n, label: lbl } : n)),
+                }));
+              }}
+            />
+            {Object.entries(selectedNode.params).map(([k, v]) =>
+              renderParamControl(selectedNode, k, v)
+            )}
+            {Object.keys(selectedNode.params).length === 0 && (
+              <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                Connect generator/filter nodes into any of the 7 PBR channels (Albedo, Normal, Roughness, Metalness, AO, Height, Emissive).
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      <div className="divider" />
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div className="section-title">Bake & Export (Up to 4K Seamless)</div>
+        <input
+          type="text"
+          value={graph.name}
+          onChange={(e) => setGraph((prev) => ({ ...prev, name: e.target.value }))}
+          placeholder="Material Name"
+        />
+        <div className="field-row">
+          <label>Output Size</label>
+          <select
+            style={{ width: 135 }}
+            value={exportRes}
+            onChange={(e) => setExportRes(Number(e.target.value))}
+          >
+            <option value={256}>256 × 256</option>
+            <option value={512}>512 × 512</option>
+            <option value={1024}>1024 × 1024 (1K)</option>
+            <option value={2048}>2048 × 2048 (2K)</option>
+            <option value={4096}>4096 × 4096 (4K)</option>
+          </select>
+        </div>
+
+        {bakeProgress && (
           <div>
-            <div className="field-row" style={{ marginBottom: 6 }}>
-              <span className="section-title">Node: {selectedNode.label}</span>
-              {selectedNode.type !== 'output' && (
-                <button className="btn sm danger" onClick={deleteSelectedNode} title="Delete Node">
-                  <Trash2 size={12} />
-                </button>
-              )}
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <input
-                type="text"
-                value={selectedNode.label}
-                onChange={(e) => {
-                  const lbl = e.target.value;
-                  setGraph((prev) => ({
-                    ...prev,
-                    nodes: prev.nodes.map((n) => (n.id === selectedNode.id ? { ...n, label: lbl } : n)),
-                  }));
+            <div
+              style={{
+                height: 6,
+                borderRadius: 99,
+                background: 'var(--bg-input)',
+                overflow: 'hidden',
+                border: '1px solid var(--border)',
+              }}
+            >
+              <div
+                style={{
+                  width: `${bakeProgress.percent}%`,
+                  height: '100%',
+                  background: 'var(--accent)',
+                  transition: 'width 0.12s ease',
                 }}
               />
-              {Object.entries(selectedNode.params).map(([k, v]) =>
-                renderParamControl(selectedNode, k, v)
-              )}
-              {Object.keys(selectedNode.params).length === 0 && (
-                <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  Connect generator/filter nodes into any of the 7 PBR channels (Albedo, Normal, Roughness, Metalness, AO, Height, Emissive).
-                </div>
-              )}
+            </div>
+            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3 }}>
+              {bakeProgress.label} ({bakeProgress.percent}%)
             </div>
           </div>
         )}
 
-        <div className="divider" />
-
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          <div className="section-title">Bake & Export (Up to 4K Seamless)</div>
-          <input
-            type="text"
-            value={graph.name}
-            onChange={(e) => setGraph((prev) => ({ ...prev, name: e.target.value }))}
-            placeholder="Material Name"
-          />
-          <div className="field-row">
-            <label>Output Size</label>
-            <select
-              style={{ width: 135 }}
-              value={exportRes}
-              onChange={(e) => setExportRes(Number(e.target.value))}
-            >
-              <option value={256}>256 × 256</option>
-              <option value={512}>512 × 512</option>
-              <option value={1024}>1024 × 1024 (1K)</option>
-              <option value={2048}>2048 × 2048 (2K)</option>
-              <option value={4096}>4096 × 4096 (4K)</option>
-            </select>
-          </div>
-          <button
-            className="btn primary"
-            disabled={bakingRes}
-            onClick={() => bakeAtResolution('apply')}
-          >
-            <Wand2 size={14} /> {bakingRes ? 'Baking...' : `Bake ${exportRes}px & Apply to 3D`}
-          </button>
-          <button
-            className="btn"
-            disabled={bakingRes || !activeTex}
-            onClick={() => bakeAtResolution('update')}
-          >
-            Update Active Texture ({activeTex?.name})
-          </button>
-          <button className="btn" disabled={bakingRes} onClick={() => bakeAtResolution('new')}>
-            Save as New PBR Texture Asset
-          </button>
-        </div>
+        <button
+          className="btn primary"
+          disabled={bakingRes}
+          onClick={() => bakeAtResolution('apply')}
+        >
+          <Wand2 size={14} /> {bakingRes ? 'Baking in Worker...' : `Bake ${exportRes}px & Apply to 3D`}
+        </button>
+        <button
+          className="btn"
+          disabled={bakingRes || !activeTex}
+          onClick={() => bakeAtResolution('update')}
+        >
+          Update Active Texture ({activeTex?.name})
+        </button>
+        <button className="btn" disabled={bakingRes} onClick={() => bakeAtResolution('new')}>
+          Save as New PBR Texture Asset
+        </button>
+      </div>
     </>
   );
 
