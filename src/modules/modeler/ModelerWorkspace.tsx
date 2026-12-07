@@ -2,6 +2,10 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
@@ -35,6 +39,8 @@ import {
   Save,
   ScanEye,
   Scissors,
+  Shield,
+  Sparkles,
   Square,
   SquareDashed,
   Sun,
@@ -45,8 +51,10 @@ import {
 } from 'lucide-react';
 import {
   useStudioStore,
+  type ColliderType,
   type LightingPresetId,
   type PrimitiveType,
+  type RigidBodyType,
   type SceneObject,
   type ShaderAsset,
   type TextureAsset,
@@ -82,9 +90,23 @@ import { evaluateModifierStack } from '../../utils/modifiers';
 import { importModelFile } from '../../utils/importers';
 import { deriveNormalAndRoughnessFromCanvas } from '../../utils/proceduralTextures';
 import { ResizableLayout } from '../../components/ResizableLayout';
+import { MaterialAssetBrowser } from '../../components/MaterialAssetBrowser';
 import { ModifierStackPanel } from './ModifierStackPanel';
 import { JointRigPanel } from './JointRigPanel';
 import { evaluateRigTransforms } from '../../utils/rigEvaluator';
+import {
+  EnvironmentManager,
+  HDRI_PRESETS,
+  resolveThreeToneMapping,
+  TONE_MAPPING_OPTIONS,
+  type HdriPresetId,
+  type ToneMappingId,
+} from '../../utils/environmentManager';
+import {
+  MATERIAL_DRAG_MIME,
+  type MaterialLibraryItem,
+} from '../../utils/materialLibrary';
+import { computeConvexHull, computeMeshBounds } from '../../utils/lodAndPhysics';
 
 const PRIMITIVES: { type: PrimitiveType; label: string }[] = [
   { type: 'box', label: 'Cube' },
@@ -173,6 +195,26 @@ function createMaterialForObject(
   if (obj.material.shaderId) {
     const sh = shaders.find((s) => s.id === obj.material.shaderId);
     if (sh) {
+      let boundTex: THREE.Texture | null = null;
+      const targetTexId = sh.textureId || obj.material.textureId || textures[0]?.id || null;
+      if (targetTexId) {
+        const tex = textures.find((t) => t.id === targetTexId);
+        if (tex?.albedoDataUrl) {
+          const cacheKey = `${tex.id}_shd:${tex.albedoDataUrl.length}:${tex.albedoDataUrl.slice(-20)}`;
+          let cached = textureCache.get(cacheKey);
+          if (!cached) {
+            cached = new THREE.TextureLoader().load(tex.albedoDataUrl);
+            cached.wrapS = THREE.RepeatWrapping;
+            cached.wrapT = THREE.RepeatWrapping;
+            cached.colorSpace = THREE.SRGBColorSpace;
+            textureCache.set(cacheKey, cached);
+          }
+          boundTex = cached;
+        }
+      }
+      const st = useStudioStore.getState();
+      const rad = THREE.MathUtils.degToRad(st.lightAngle);
+      const cfg = LIGHTING_CONFIGS[st.lightingPreset];
       return new THREE.ShaderMaterial({
         vertexShader: sh.vertexShader,
         fragmentShader: sh.fragmentShader,
@@ -188,6 +230,11 @@ function createMaterialForObject(
           uColorB: { value: new THREE.Color(sh.uniforms.colorB) },
           uSpeed: { value: sh.uniforms.speed },
           uIntensity: { value: sh.uniforms.intensity },
+          uTex0: { value: boundTex },
+          uLightDir: { value: new THREE.Vector3(Math.cos(rad), 0.85, Math.sin(rad)).normalize() },
+          uLightColor: { value: new THREE.Color(cfg.keyColor).multiplyScalar(st.lightIntensity) },
+          uAmbientColor: { value: new THREE.Color(cfg.hemiSky).multiplyScalar(Math.max(0.3, st.ambientIntensity)) },
+          uEnvIntensity: { value: st.envIntensity },
         },
       });
     }
@@ -290,6 +337,7 @@ export const ModelerWorkspace: React.FC = () => {
     showGrid,
     showAxes,
     showJoints,
+    showColliders,
     rigTestMode,
     rigPlaying,
     selectedVertexKeys,
@@ -310,6 +358,21 @@ export const ModelerWorkspace: React.FC = () => {
     ambientIntensity,
     lightAngle,
     shadowsEnabled,
+    shadowCatcherEnabled,
+    hdriPreset,
+    customHdriUrl,
+    customHdriIsHdr,
+    customHdriName,
+    envIntensity,
+    envRotation,
+    showEnvBackground,
+    toneMapping,
+    exposure,
+    bloomEnabled,
+    bloomStrength,
+    bloomThreshold,
+    bloomRadius,
+    materialDrawerOpen,
     textures,
     shaders,
     setEditorMode,
@@ -319,6 +382,7 @@ export const ModelerWorkspace: React.FC = () => {
     toggleGrid,
     toggleAxes,
     toggleShowJoints,
+    toggleShowColliders,
     toggleRigTestMode,
     toggleRigPlaying,
     resetAllJoints,
@@ -341,6 +405,20 @@ export const ModelerWorkspace: React.FC = () => {
     setAmbientIntensity,
     setLightAngle,
     setShadowsEnabled,
+    setShadowCatcherEnabled,
+    setHdriPreset,
+    setCustomHdri,
+    setEnvIntensity,
+    setEnvRotation,
+    setShowEnvBackground,
+    setToneMapping,
+    setExposure,
+    setBloomEnabled,
+    setBloomStrength,
+    setBloomThreshold,
+    setBloomRadius,
+    toggleMaterialDrawer,
+    applyLibraryItemToObject,
     undo,
     redo,
     selectObject,
@@ -370,6 +448,7 @@ export const ModelerWorkspace: React.FC = () => {
   const [sliceAxis, setSliceAxis] = useState<'x' | 'y' | 'z'>('y');
   const [sliceOffset, setSliceOffset] = useState(0);
   const [dragOver, setDragOver] = useState(false);
+  const [materialDragOver, setMaterialDragOver] = useState(false);
   const [marqueeRect, setMarqueeRect] = useState<{
     left: number;
     top: number;
@@ -378,10 +457,17 @@ export const ModelerWorkspace: React.FC = () => {
   } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const hdriInputRef = useRef<HTMLInputElement | null>(null);
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const composerRef = useRef<EffectComposer | null>(null);
+  const bloomPassRef = useRef<UnrealBloomPass | null>(null);
+  const envMgrRef = useRef<EnvironmentManager | null>(null);
+  const shadowCatcherRef = useRef<THREE.Mesh | null>(null);
+  const bloomEnabledRef = useRef(bloomEnabled);
+  bloomEnabledRef.current = bloomEnabled;
   const orbitRef = useRef<OrbitControls | null>(null);
   const meshMapRef = useRef<Map<string, THREE.Mesh>>(new Map());
   const textureCacheRef = useRef<Map<string, THREE.Texture>>(new Map());
@@ -389,6 +475,7 @@ export const ModelerWorkspace: React.FC = () => {
   const gridRef = useRef<THREE.GridHelper | null>(null);
   const axesRef = useRef<THREE.AxesHelper | null>(null);
   const jointGizmosGroupRef = useRef<THREE.Group | null>(null);
+  const colliderGizmosGroupRef = useRef<THREE.Group | null>(null);
 
   // Edit Mode visual overlays & sub-element pivot
   const highlightMeshRef = useRef<THREE.Mesh | null>(null);
@@ -725,8 +812,41 @@ export const ModelerWorkspace: React.FC = () => {
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = resolveThreeToneMapping(useStudioStore.getState().toneMapping);
+    renderer.toneMappingExposure = useStudioStore.getState().exposure;
     container.appendChild(renderer.domElement);
     rendererRef.current = renderer;
+
+    const envMgr = new EnvironmentManager(renderer);
+    envMgrRef.current = envMgr;
+
+    // EffectComposer for optional real-time Bloom + Tone Mapping OutputPass
+    const composer = new EffectComposer(renderer);
+    const renderPass = new RenderPass(scene, camera);
+    const bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(Math.max(container.clientWidth, 1), Math.max(container.clientHeight, 1)),
+      useStudioStore.getState().bloomStrength,
+      useStudioStore.getState().bloomRadius,
+      useStudioStore.getState().bloomThreshold
+    );
+    const outputPass = new OutputPass();
+    composer.addPass(renderPass);
+    composer.addPass(bloomPass);
+    composer.addPass(outputPass);
+    composerRef.current = composer;
+    bloomPassRef.current = bloomPass;
+
+    // Soft Shadow Catcher ground plane (receives directional shadows cleanly)
+    const shadowCatcher = new THREE.Mesh(
+      new THREE.PlaneGeometry(40, 40),
+      new THREE.ShadowMaterial({ opacity: 0.26 })
+    );
+    shadowCatcher.rotation.x = -Math.PI / 2;
+    shadowCatcher.position.y = -0.004;
+    shadowCatcher.receiveShadow = true;
+    shadowCatcher.visible = useStudioStore.getState().shadowCatcherEnabled;
+    scene.add(shadowCatcher);
+    shadowCatcherRef.current = shadowCatcher;
 
     // Lights
     const hemi = new THREE.HemisphereLight(0xdce8ff, 0x262c3a, 0.75);
@@ -757,6 +877,11 @@ export const ModelerWorkspace: React.FC = () => {
     jointGizmos.name = 'JointGizmosGroup';
     scene.add(jointGizmos);
     jointGizmosGroupRef.current = jointGizmos;
+
+    const colliderGizmos = new THREE.Group();
+    colliderGizmos.name = 'ColliderGizmosGroup';
+    scene.add(colliderGizmos);
+    colliderGizmosGroupRef.current = colliderGizmos;
 
     // Edit Mode Overlays: Face highlight, Vertices, Selected Vertices, Edges, Selected Edges
     const highlightMat = new THREE.MeshBasicMaterial({
@@ -1691,11 +1816,13 @@ export const ModelerWorkspace: React.FC = () => {
     window.addEventListener('keyup', onKeyUp, true);
 
     const resizeObserver = new ResizeObserver(() => {
-      const w = container.clientWidth;
+      const w = Math.max(container.clientWidth, 1);
       const h = Math.max(container.clientHeight, 1);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      composer.setSize(w, h);
+      bloomPass.resolution.set(w, h);
     });
     resizeObserver.observe(container);
 
@@ -1756,7 +1883,11 @@ export const ModelerWorkspace: React.FC = () => {
           mesh.material.uniforms.uTime.value = elapsed;
         }
       }
-      renderer.render(scene, camera);
+      if (bloomEnabledRef.current) {
+        composer.render();
+      } else {
+        renderer.render(scene, camera);
+      }
     };
     animate();
 
@@ -1783,6 +1914,10 @@ export const ModelerWorkspace: React.FC = () => {
       allEdgesMat.dispose();
       selEdgesLines.geometry.dispose();
       selEdgesMat.dispose();
+      shadowCatcher.geometry.dispose();
+      (shadowCatcher.material as THREE.Material).dispose();
+      envMgr.dispose();
+      composer.dispose();
       renderer.dispose();
       meshMapRef.current.forEach((m) => {
         m.geometry.dispose();
@@ -1832,7 +1967,81 @@ export const ModelerWorkspace: React.FC = () => {
     if (rendererRef.current) {
       rendererRef.current.shadowMap.enabled = shadowsEnabled;
     }
-  }, [lightingPreset, lightIntensity, ambientIntensity, lightAngle, shadowsEnabled]);
+    if (shadowCatcherRef.current) {
+      shadowCatcherRef.current.visible = shadowsEnabled && shadowCatcherEnabled;
+    }
+
+    // Keep live ShaderMaterial lighting uniforms synchronized
+    const lightDirVec = new THREE.Vector3(Math.cos(rad), 0.85, Math.sin(rad)).normalize();
+    const keyCol = new THREE.Color(cfg.keyColor).multiplyScalar(lightIntensity);
+    const ambCol = new THREE.Color(cfg.hemiSky).multiplyScalar(Math.max(0.3, ambientIntensity));
+    for (const mesh of meshMapRef.current.values()) {
+      if (mesh.material instanceof THREE.ShaderMaterial) {
+        if (mesh.material.uniforms.uLightDir) mesh.material.uniforms.uLightDir.value.copy(lightDirVec);
+        if (mesh.material.uniforms.uLightColor) mesh.material.uniforms.uLightColor.value.copy(keyCol);
+        if (mesh.material.uniforms.uAmbientColor) mesh.material.uniforms.uAmbientColor.value.copy(ambCol);
+        if (mesh.material.uniforms.uEnvIntensity) mesh.material.uniforms.uEnvIntensity.value = envIntensity;
+      }
+    }
+  }, [lightingPreset, lightIntensity, ambientIntensity, lightAngle, shadowsEnabled, shadowCatcherEnabled, envIntensity]);
+
+  // --- Sync HDRI Environment, Tone Mapping & Bloom Post-Processing ---
+  useEffect(() => {
+    const scene = sceneRef.current;
+    const renderer = rendererRef.current;
+    const envMgr = envMgrRef.current;
+    if (!scene || !renderer || !envMgr) return;
+
+    let cancelled = false;
+    const applyEnvTex = (tex: THREE.Texture | null) => {
+      if (cancelled) return;
+      scene.environment = tex;
+      scene.environmentIntensity = envIntensity;
+      const rotRad = THREE.MathUtils.degToRad(envRotation);
+      scene.environmentRotation.y = rotRad;
+      scene.backgroundRotation.y = rotRad;
+      if (showEnvBackground && tex) {
+        scene.background = tex;
+        scene.backgroundBlurriness = 0.25;
+      } else {
+        scene.background = null;
+      }
+    };
+
+    if (hdriPreset === 'custom' && customHdriUrl) {
+      envMgr
+        .loadCustomHdri(customHdriUrl, customHdriIsHdr)
+        .then(applyEnvTex)
+        .catch(() => applyEnvTex(envMgr.getPresetEnvironment('studio_softbox')));
+    } else {
+      applyEnvTex(envMgr.getPresetEnvironment(hdriPreset));
+    }
+
+    renderer.toneMapping = resolveThreeToneMapping(toneMapping);
+    renderer.toneMappingExposure = exposure;
+
+    if (bloomPassRef.current) {
+      bloomPassRef.current.strength = bloomStrength;
+      bloomPassRef.current.threshold = bloomThreshold;
+      bloomPassRef.current.radius = bloomRadius;
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    hdriPreset,
+    customHdriUrl,
+    customHdriIsHdr,
+    envIntensity,
+    envRotation,
+    showEnvBackground,
+    toneMapping,
+    exposure,
+    bloomStrength,
+    bloomThreshold,
+    bloomRadius,
+  ]);
 
   useEffect(() => {
     const scene = sceneRef.current;
@@ -1853,6 +2062,78 @@ export const ModelerWorkspace: React.FC = () => {
   useEffect(() => {
     if (axesRef.current) axesRef.current.visible = showAxes;
   }, [showAxes]);
+
+  // --- Sync 3D Physics Collider Wireframe Gizmos (Box / Sphere / Capsule / Convex Hull) ---
+  useEffect(() => {
+    const group = colliderGizmosGroupRef.current;
+    if (!group) return;
+
+    while (group.children.length > 0) {
+      const child = group.children[0];
+      group.remove(child);
+      if (child instanceof THREE.LineSegments || child instanceof THREE.Mesh) {
+        child.geometry.dispose();
+        (child.material as THREE.Material).dispose();
+      }
+    }
+
+    group.visible = showColliders;
+    if (!showColliders) return;
+
+    for (const obj of objects) {
+      if (!obj.visible || obj.collider.type === 'none') continue;
+      if (isolatedObjectId && isolatedObjectId !== obj.id) continue;
+
+      const evaluated = evaluateModifierStack(obj, objects);
+      const bounds = computeMeshBounds(evaluated);
+      const off = obj.collider.offset ?? { x: 0, y: 0, z: 0 };
+
+      let srcGeo: THREE.BufferGeometry | null = null;
+      if (obj.collider.type === 'box') {
+        srcGeo = new THREE.BoxGeometry(bounds.size.x, bounds.size.y, bounds.size.z);
+        srcGeo.translate(bounds.center.x, bounds.center.y, bounds.center.z);
+      } else if (obj.collider.type === 'sphere') {
+        srcGeo = new THREE.SphereGeometry(bounds.boundingSphereRadius, 18, 12);
+        srcGeo.translate(bounds.center.x, bounds.center.y, bounds.center.z);
+      } else if (obj.collider.type === 'capsule') {
+        const r = obj.collider.capsuleRadius ?? bounds.capsuleRadius;
+        const h = obj.collider.capsuleHeight ?? bounds.capsuleHeight;
+        srcGeo = new THREE.CapsuleGeometry(r, Math.max(0.01, h - r * 2), 6, 14);
+        srcGeo.translate(bounds.center.x, bounds.center.y, bounds.center.z);
+      } else if (obj.collider.type === 'convex_hull') {
+        const hull = computeConvexHull(evaluated);
+        if (hull.positions.length >= 9) {
+          srcGeo = new THREE.BufferGeometry();
+          srcGeo.setAttribute('position', new THREE.Float32BufferAttribute(hull.positions, 3));
+        }
+      }
+
+      if (!srcGeo) continue;
+      const edges = new THREE.EdgesGeometry(srcGeo, 15);
+      srcGeo.dispose();
+      const color = obj.collider.isTrigger
+        ? 0xf5b942
+        : obj.collider.bodyType === 'static'
+          ? 0x38bdf8
+          : 0x3ddc97;
+      const line = new THREE.LineSegments(
+        edges,
+        new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.9 })
+      );
+      line.position.set(
+        obj.position.x + off.x,
+        obj.position.y + off.y,
+        obj.position.z + off.z
+      );
+      line.rotation.set(
+        THREE.MathUtils.degToRad(obj.rotation.x),
+        THREE.MathUtils.degToRad(obj.rotation.y),
+        THREE.MathUtils.degToRad(obj.rotation.z)
+      );
+      line.scale.set(obj.scale.x, obj.scale.y, obj.scale.z);
+      group.add(line);
+    }
+  }, [objects, showColliders, isolatedObjectId]);
 
   // --- Sync Scene Meshes (evaluating Modifier Stack when in Object/Paint Mode, base mesh in Edit Mode) ---
   useEffect(() => {
@@ -2283,6 +2564,24 @@ export const ModelerWorkspace: React.FC = () => {
                 key={obj.id}
                 className={`list-item ${isSelected ? 'selected' : ''}`}
                 onClick={(e) => selectObject(obj.id, e.ctrlKey || e.metaKey)}
+                onDragOver={(e) => {
+                  if (e.dataTransfer.types.includes(MATERIAL_DRAG_MIME)) {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'copy';
+                  }
+                }}
+                onDrop={(e) => {
+                  const raw = e.dataTransfer.getData(MATERIAL_DRAG_MIME);
+                  if (!raw) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  try {
+                    const item = JSON.parse(raw) as MaterialLibraryItem;
+                    applyLibraryItemToObject(item, obj.id);
+                  } catch {
+                    // ignore malformed drop
+                  }
+                }}
               >
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {isIsolated && <strong style={{ marginRight: 4 }}>[ISO]</strong>}
@@ -2509,23 +2808,215 @@ export const ModelerWorkspace: React.FC = () => {
               onChange={(e) => setShadowsEnabled(e.target.checked)}
             />
           </div>
+          <div className="field-row">
+            <label>Shadow Floor</label>
+            <input
+              type="checkbox"
+              checked={shadowCatcherEnabled}
+              onChange={(e) => setShadowCatcherEnabled(e.target.checked)}
+            />
+          </div>
+        </div>
+      </div>
+
+      <div className="divider" />
+
+      <div>
+        <div className="section-title">HDRI & Post-FX</div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+          <div className="field-row">
+            <label>HDRI Map</label>
+            <select
+              style={{ width: 132 }}
+              value={hdriPreset}
+              onChange={(e) => setHdriPreset(e.target.value as HdriPresetId)}
+            >
+              {HDRI_PRESETS.map((h) => (
+                <option key={h.id} value={h.id}>
+                  {h.label}
+                </option>
+              ))}
+              {customHdriUrl && (
+                <option value="custom">Custom: {customHdriName || 'HDRI'}</option>
+              )}
+            </select>
+          </div>
+          <input
+            ref={hdriInputRef}
+            type="file"
+            accept=".hdr,.png,.jpg,.jpeg,.webp"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) {
+                const isHdr = f.name.toLowerCase().endsWith('.hdr');
+                setCustomHdri(URL.createObjectURL(f), isHdr, f.name);
+              }
+              e.target.value = '';
+            }}
+          />
+          <button className="btn sm" onClick={() => hdriInputRef.current?.click()}>
+            <Upload size={11} /> Load Custom .HDR
+          </button>
+          <div className="field-row">
+            <label>IBL ({envIntensity.toFixed(2)})</label>
+            <input
+              type="range"
+              min={0}
+              max={2.5}
+              step={0.05}
+              value={envIntensity}
+              onChange={(e) => setEnvIntensity(Number(e.target.value))}
+            />
+          </div>
+          <div className="field-row">
+            <label>HDRI Rot ({envRotation}°)</label>
+            <input
+              type="range"
+              min={0}
+              max={360}
+              step={5}
+              value={envRotation}
+              onChange={(e) => setEnvRotation(Number(e.target.value))}
+            />
+          </div>
+          <div className="field-row">
+            <label>Show Skybox</label>
+            <input
+              type="checkbox"
+              checked={showEnvBackground}
+              onChange={(e) => setShowEnvBackground(e.target.checked)}
+            />
+          </div>
+          <div className="field-row">
+            <label>Tone Map</label>
+            <select
+              style={{ width: 132 }}
+              value={toneMapping}
+              onChange={(e) => setToneMapping(e.target.value as ToneMappingId)}
+            >
+              {TONE_MAPPING_OPTIONS.map((tm) => (
+                <option key={tm.id} value={tm.id}>
+                  {tm.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="field-row">
+            <label>Exposure ({exposure.toFixed(2)})</label>
+            <input
+              type="range"
+              min={0.3}
+              max={2.5}
+              step={0.05}
+              value={exposure}
+              onChange={(e) => setExposure(Number(e.target.value))}
+            />
+          </div>
+          <div className="field-row">
+            <label>Bloom Glow</label>
+            <input
+              type="checkbox"
+              checked={bloomEnabled}
+              onChange={(e) => setBloomEnabled(e.target.checked)}
+            />
+          </div>
+          {bloomEnabled && (
+            <>
+              <div className="field-row">
+                <label>Strength ({bloomStrength.toFixed(2)})</label>
+                <input
+                  type="range"
+                  min={0}
+                  max={2}
+                  step={0.05}
+                  value={bloomStrength}
+                  onChange={(e) => setBloomStrength(Number(e.target.value))}
+                />
+              </div>
+              <div className="field-row">
+                <label>Threshold ({bloomThreshold.toFixed(2)})</label>
+                <input
+                  type="range"
+                  min={0}
+                  max={1.5}
+                  step={0.05}
+                  value={bloomThreshold}
+                  onChange={(e) => setBloomThreshold(Number(e.target.value))}
+                />
+              </div>
+              <div className="field-row">
+                <label>Radius ({bloomRadius.toFixed(2)})</label>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={bloomRadius}
+                  onChange={(e) => setBloomRadius(Number(e.target.value))}
+                />
+              </div>
+            </>
+          )}
         </div>
       </div>
     </>
   );
 
-  // --- Center Viewport ---
+  // --- Center Viewport (with collapsible bottom Material & Shader Browser) ---
   const centerContent = (
+    <div style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%', minHeight: 0 }}>
     <section
       className="viewport-wrap"
+      style={{ flex: 1, minHeight: 0 }}
       onDragOver={(e) => {
         e.preventDefault();
-        setDragOver(true);
+        if (e.dataTransfer.types.includes(MATERIAL_DRAG_MIME)) {
+          e.dataTransfer.dropEffect = 'copy';
+          setMaterialDragOver(true);
+          setDragOver(false);
+        } else {
+          setDragOver(true);
+          setMaterialDragOver(false);
+        }
       }}
-      onDragLeave={() => setDragOver(false)}
+      onDragLeave={(e) => {
+        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+        setDragOver(false);
+        setMaterialDragOver(false);
+      }}
       onDrop={(e) => {
         e.preventDefault();
         setDragOver(false);
+        setMaterialDragOver(false);
+        const matRaw = e.dataTransfer.getData(MATERIAL_DRAG_MIME);
+        if (matRaw) {
+          try {
+            const item = JSON.parse(matRaw) as MaterialLibraryItem;
+            // Raycast exact 3D mesh under drop cursor!
+            let targetId: string | null = null;
+            const mount = mountRef.current;
+            const cam = cameraRef.current;
+            if (mount && cam) {
+              const rect = mount.getBoundingClientRect();
+              const ndc = new THREE.Vector2(
+                ((e.clientX - rect.left) / rect.width) * 2 - 1,
+                -((e.clientY - rect.top) / rect.height) * 2 + 1
+              );
+              const rc = new THREE.Raycaster();
+              rc.setFromCamera(ndc, cam);
+              const meshes = Array.from(meshMapRef.current.values()).filter((m) => m.visible);
+              const hits = rc.intersectObjects(meshes, false);
+              if (hits.length > 0) {
+                targetId = (hits[0].object.userData?.studioId as string | undefined) ?? null;
+              }
+            }
+            applyLibraryItemToObject(item, targetId);
+          } catch {
+            // ignore malformed material drag
+          }
+          return;
+        }
         handleModelFiles(e.dataTransfer.files);
       }}
     >
@@ -2618,6 +3109,14 @@ export const ModelerWorkspace: React.FC = () => {
             title="Show/Hide 3D Joint Pivots & Axes"
           >
             <Link2 size={13} />
+          </button>
+
+          <button
+            className={`btn sm ${showColliders ? 'active' : ''}`}
+            onClick={toggleShowColliders}
+            title="Show/Hide 3D Physics Colliders (Box, Sphere, Capsule, Convex Hull)"
+          >
+            <Shield size={13} />
           </button>
         </div>
 
@@ -2742,6 +3241,22 @@ export const ModelerWorkspace: React.FC = () => {
               ))}
             </select>
           </div>
+
+          <button
+            className={`btn sm ${bloomEnabled ? 'active' : ''}`}
+            onClick={() => setBloomEnabled(!bloomEnabled)}
+            title="Toggle ACES Bloom Post-Processing"
+          >
+            <Sparkles size={12} /> Bloom
+          </button>
+
+          <button
+            className={`btn sm ${materialDrawerOpen ? 'primary' : ''}`}
+            onClick={toggleMaterialDrawer}
+            title="Toggle Material & Shader Asset Browser (drag onto any 3D object)"
+          >
+            <Layers size={12} /> Materials
+          </button>
         </div>
       </div>
 
@@ -2758,8 +3273,29 @@ export const ModelerWorkspace: React.FC = () => {
         />
       )}
 
-      {/* Drag & Drop 3D File Overlay */}
+      {/* Drag & Drop 3D File / Material Overlay */}
       {dragOver && <div className="drop-overlay">Drop .GLB / .GLTF / .OBJ / .FBX to import into scene</div>}
+      {materialDragOver && (
+        <div
+          style={{
+            position: 'absolute',
+            top: 56,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 40,
+            pointerEvents: 'none',
+            background: 'var(--accent)',
+            color: '#fff',
+            padding: '5px 14px',
+            borderRadius: 99,
+            fontSize: 12,
+            fontWeight: 600,
+            boxShadow: 'var(--shadow-float)',
+          }}
+        >
+          Release over any 3D object to apply Material / Shader
+        </div>
+      )}
 
       {/* Floating Live Rig / Mechanics Test Deck */}
       {rigTestMode && (
@@ -2868,6 +3404,13 @@ export const ModelerWorkspace: React.FC = () => {
         }}
       />
     </section>
+
+    {materialDrawerOpen && (
+      <div className="mat-drawer">
+        <MaterialAssetBrowser compact onClose={toggleMaterialDrawer} />
+      </div>
+    )}
+    </div>
   );
 
   // --- Right Panel: Inspector ---
@@ -3268,34 +3811,107 @@ export const ModelerWorkspace: React.FC = () => {
           <div className="field-row">
             <label>Collider</label>
             <select
-              style={{ width: 140 }}
+              style={{ width: 145 }}
               value={selectedObj.collider.type}
               onChange={(e) =>
                 updateObjectCollider(selectedObj.id, {
-                  type: e.target.value as 'none' | 'box' | 'sphere',
+                  type: e.target.value as ColliderType,
                 })
               }
             >
               <option value="none">None</option>
               <option value="box">BoxCollider</option>
               <option value="sphere">SphereCollider</option>
+              <option value="capsule">CapsuleCollider</option>
+              <option value="convex_hull">Convex Hull</option>
             </select>
           </div>
-          <div className="field-row">
-            <label>RigidBody</label>
-            <select
-              style={{ width: 140 }}
-              value={selectedObj.collider.bodyType}
-              onChange={(e) =>
-                updateObjectCollider(selectedObj.id, {
-                  bodyType: e.target.value as 'static' | 'dynamic',
-                })
-              }
-            >
-              <option value="dynamic">Dynamic</option>
-              <option value="static">Static</option>
-            </select>
-          </div>
+          {selectedObj.collider.type !== 'none' && (
+            <>
+              <div className="field-row">
+                <label>RigidBody</label>
+                <select
+                  style={{ width: 145 }}
+                  value={selectedObj.collider.bodyType}
+                  onChange={(e) =>
+                    updateObjectCollider(selectedObj.id, {
+                      bodyType: e.target.value as RigidBodyType,
+                    })
+                  }
+                >
+                  <option value="dynamic">Dynamic</option>
+                  <option value="static">Static</option>
+                  <option value="kinematic">Kinematic</option>
+                </select>
+              </div>
+              <div className="field-row">
+                <label>Mass ({(selectedObj.collider.mass ?? 1).toFixed(1)} kg)</label>
+                <input
+                  type="number"
+                  step={0.5}
+                  min={0.05}
+                  style={{ width: 85 }}
+                  value={selectedObj.collider.mass ?? 1}
+                  onChange={(e) =>
+                    updateObjectCollider(selectedObj.id, {
+                      mass: Math.max(0.05, Number(e.target.value)),
+                    })
+                  }
+                />
+              </div>
+              <div className="field-row">
+                <label>Friction ({(selectedObj.collider.friction ?? 0.35).toFixed(2)})</label>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={selectedObj.collider.friction ?? 0.35}
+                  onChange={(e) =>
+                    updateObjectCollider(selectedObj.id, { friction: Number(e.target.value) })
+                  }
+                />
+              </div>
+              <div className="field-row">
+                <label>Restitution ({(selectedObj.collider.restitution ?? 0.15).toFixed(2)})</label>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={selectedObj.collider.restitution ?? 0.15}
+                  onChange={(e) =>
+                    updateObjectCollider(selectedObj.id, { restitution: Number(e.target.value) })
+                  }
+                />
+              </div>
+              <div className="field-row">
+                <label>Use Gravity / Trigger</label>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+                  <label style={{ fontSize: 11, display: 'flex', gap: 4, alignItems: 'center' }}>
+                    <input
+                      type="checkbox"
+                      checked={selectedObj.collider.useGravity ?? true}
+                      onChange={(e) =>
+                        updateObjectCollider(selectedObj.id, { useGravity: e.target.checked })
+                      }
+                    />
+                    Grav
+                  </label>
+                  <label style={{ fontSize: 11, display: 'flex', gap: 4, alignItems: 'center' }}>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(selectedObj.collider.isTrigger)}
+                      onChange={(e) =>
+                        updateObjectCollider(selectedObj.id, { isTrigger: e.target.checked })
+                      }
+                    />
+                    Trigger
+                  </label>
+                </div>
+              </div>
+            </>
+          )}
         </div>
       </div>
     </>

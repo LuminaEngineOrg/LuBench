@@ -1,6 +1,6 @@
 {
   "name": "lubench",
-  "version": "0.3.4",
+  "version": "0.5.0",
   "description": "Desktop 3D modeling, PBR texture, GLSL shader, and game asset studio for LuminaEngine.",
   "private": true,
   "type": "module",

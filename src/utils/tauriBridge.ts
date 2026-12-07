@@ -7,6 +7,37 @@ export interface McpStatusInfo {
   endpoint: string;
 }
 
+export interface LiveLinkStatusInfo {
+  running: boolean;
+  port: number;
+  endpoint: string;
+  clientCount: number;
+  lastBroadcastMs: number;
+  broadcastCount: number;
+}
+
+export interface WorkspaceBackupInfo {
+  path: string;
+  fileName: string;
+  sizeBytes: number;
+  modifiedMs: number;
+}
+
+export interface WorkspaceOpenResult {
+  folderPath: string;
+  projectFilePath: string;
+  projectJson: string;
+  backups: WorkspaceBackupInfo[];
+}
+
+export interface WorkspaceSaveResult {
+  folderPath: string;
+  projectFilePath: string;
+  prefabFilePath: string | null;
+  backupFilePath: string | null;
+  backups: WorkspaceBackupInfo[];
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
@@ -14,6 +45,47 @@ export function isTauriRuntime(): boolean {
 export async function pickSaveFolder(): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   return await invoke<string | null>('pick_save_folder');
+}
+
+export async function pickOpenProjectFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<string | null>('pick_open_project_file');
+}
+
+export async function pickSaveProjectFile(defaultName: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<string | null>('pick_save_project_file', { defaultName });
+}
+
+export async function saveWorkspaceFolder(opts: {
+  folderPath: string;
+  projectJson: string;
+  prefabJson?: string | null;
+  createBackup: boolean;
+  maxBackups: number;
+}): Promise<WorkspaceSaveResult> {
+  if (!isTauriRuntime()) {
+    throw new Error('Workspace folder save requires Tauri desktop runtime');
+  }
+  return await invoke<WorkspaceSaveResult>('save_workspace_folder', {
+    folderPath: opts.folderPath,
+    projectJson: opts.projectJson,
+    prefabJson: opts.prefabJson ?? null,
+    createBackup: opts.createBackup,
+    maxBackups: opts.maxBackups,
+  });
+}
+
+export async function openWorkspaceFolder(folderPath: string): Promise<WorkspaceOpenResult> {
+  if (!isTauriRuntime()) {
+    throw new Error('Workspace folder open requires Tauri desktop runtime');
+  }
+  return await invoke<WorkspaceOpenResult>('open_workspace_folder', { folderPath });
+}
+
+export async function listWorkspaceBackups(folderPath: string): Promise<WorkspaceBackupInfo[]> {
+  if (!isTauriRuntime() || !folderPath) return [];
+  return await invoke<WorkspaceBackupInfo[]>('list_workspace_backups', { folderPath });
 }
 
 export async function writeTextToDisk(fullPath: string, contents: string): Promise<string> {
@@ -88,9 +160,63 @@ export async function listenMcpCommands(
   return unlisten;
 }
 
+// --- Live Link WebSocket Bridge ---
+
+export async function getLiveLinkStatus(): Promise<LiveLinkStatusInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      running: false,
+      port: 47822,
+      endpoint: 'ws://127.0.0.1:47822',
+      clientCount: 0,
+      lastBroadcastMs: 0,
+      broadcastCount: 0,
+    };
+  }
+  return await invoke<LiveLinkStatusInfo>('get_livelink_status');
+}
+
+export async function startLiveLinkServer(port: number): Promise<LiveLinkStatusInfo> {
+  if (!isTauriRuntime()) {
+    throw new Error('Live Link WebSocket server requires Tauri desktop runtime (npm run tauri dev)');
+  }
+  return await invoke<LiveLinkStatusInfo>('start_livelink_server', { port });
+}
+
+export async function stopLiveLinkServer(): Promise<LiveLinkStatusInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      running: false,
+      port: 47822,
+      endpoint: 'ws://127.0.0.1:47822',
+      clientCount: 0,
+      lastBroadcastMs: 0,
+      broadcastCount: 0,
+    };
+  }
+  return await invoke<LiveLinkStatusInfo>('stop_livelink_server');
+}
+
+export async function broadcastLiveLinkUpdate(payload: unknown): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  try {
+    return await invoke<number>('broadcast_livelink_update', {
+      payloadJson: typeof payload === 'string' ? payload : JSON.stringify(payload),
+    });
+  } catch {
+    return 0;
+  }
+}
+
+export async function listenLiveLinkStatus(
+  handler: (status: LiveLinkStatusInfo) => void
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) return null;
+  return await listen<LiveLinkStatusInfo>('livelink-status', (event) => handler(event.payload));
+}
+
 export function joinPath(dir: string, filename: string): string {
   const cleanDir = dir.replace(/[\\/]+$/, '');
   const sep = cleanDir.includes('\\') ? '\\' : '/';
   return `${cleanDir}${sep}${filename}`;
 }
-

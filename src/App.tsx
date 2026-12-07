@@ -1,10 +1,11 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   Box,
   Home,
   Image as ImageIcon,
   Moon,
   Package,
+  Radio,
   Redo2,
   Save,
   Settings,
@@ -28,12 +29,21 @@ import { AssetHubWorkspace } from './modules/assets/AssetHubWorkspace';
 import { SettingsModal } from './components/SettingsModal';
 import { MainMenu } from './components/MainMenu';
 import {
+  broadcastLiveLinkUpdate,
+  getLiveLinkStatus,
   getMcpStatus,
+  isTauriRuntime,
+  listenLiveLinkStatus,
   listenMcpCommands,
+  saveWorkspaceFolder,
   submitMcpCapture,
   syncMcpSceneState,
 } from './utils/tauriBridge';
-import { saveTextFile } from './utils/exporters';
+import {
+  buildLiveLinkPayload,
+  buildLuminaPrefabManifest,
+  saveTextFile,
+} from './utils/exporters';
 
 const TABS: { id: StudioTab; label: string; icon: React.ReactNode }[] = [
   { id: 'modeler', label: '3D Modeler', icon: <Box size={14} /> },
@@ -63,17 +73,33 @@ export const App: React.FC = () => {
     mcpRunning,
     setMcpRunning,
     setMcpPort,
+    liveLinkRunning,
+    liveLinkPort,
+    liveLinkClients,
+    liveLinkAutoSync,
+    setLiveLinkPort,
+    setLiveLinkStatusState,
+    appendLiveLinkLog,
+    prefabMeta,
+    lodConfig,
+    workspaceFolder,
+    autosaveEnabled,
+    autosaveIntervalSec,
+    createLocalBackup,
+    setLastAutosaveAt,
     setSettingsOpen,
     saveCurrentProject,
     saveDirectory,
     directSaveToFolder,
   } = useStudioStore();
 
+  const liveLinkTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
-  // Query initial MCP auto-start status from Tauri Rust backend
+  // Query initial MCP & Live Link auto-start status from Tauri Rust backend
   useEffect(() => {
     getMcpStatus()
       .then((info) => {
@@ -81,7 +107,118 @@ export const App: React.FC = () => {
         if (info.port) setMcpPort(info.port);
       })
       .catch(() => {});
-  }, [setMcpRunning, setMcpPort]);
+
+    getLiveLinkStatus()
+      .then((info) => {
+        setLiveLinkStatusState(info.running, info.clientCount, info.broadcastCount);
+        if (info.port) setLiveLinkPort(info.port);
+      })
+      .catch(() => {});
+
+    let cancelled = false;
+    let unlistenLl: (() => void) | null = null;
+    listenLiveLinkStatus((status) => {
+      if (cancelled) return;
+      useStudioStore
+        .getState()
+        .setLiveLinkStatusState(status.running, status.clientCount, status.broadcastCount);
+    })
+      .then((fn) => {
+        if (cancelled) {
+          if (fn) fn();
+        } else {
+          unlistenLl = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      if (unlistenLl) unlistenLl();
+    };
+  }, [setMcpRunning, setMcpPort, setLiveLinkPort, setLiveLinkStatusState]);
+
+  // Live Link Auto-Sync: debounced real-time broadcast to connected LuminaEngine clients
+  useEffect(() => {
+    if (!liveLinkRunning || !liveLinkAutoSync) return;
+    if (liveLinkTimerRef.current !== null) {
+      window.clearTimeout(liveLinkTimerRef.current);
+    }
+    liveLinkTimerRef.current = window.setTimeout(() => {
+      const st = useStudioStore.getState();
+      if (!st.liveLinkRunning || !st.liveLinkAutoSync) return;
+      const payload = buildLiveLinkPayload(
+        st.projectName,
+        st.objects,
+        st.textures,
+        st.shaders,
+        st.prefabMeta,
+        st.lodConfig
+      );
+      broadcastLiveLinkUpdate(payload)
+        .then((delivered) => {
+          if (delivered > 0) {
+            appendLiveLinkLog(
+              `Auto-synced "${st.projectName}" (${st.objects.length} objs) → ${delivered} client(s)`
+            );
+          }
+        })
+        .catch(() => {});
+    }, 280);
+    return () => {
+      if (liveLinkTimerRef.current !== null) {
+        window.clearTimeout(liveLinkTimerRef.current);
+      }
+    };
+  }, [
+    liveLinkRunning,
+    liveLinkAutoSync,
+    projectName,
+    objects,
+    textures,
+    shaders,
+    prefabMeta,
+    lodConfig,
+    appendLiveLinkLog,
+  ]);
+
+  // Periodic Autosave & Rolling Backups (.lubench workspace folder + local fallback)
+  useEffect(() => {
+    if (!autosaveEnabled) return;
+    const ms = Math.max(15, autosaveIntervalSec) * 1000;
+    const id = window.setInterval(async () => {
+      const st = useStudioStore.getState();
+      if (st.showMainMenu) return;
+      const entry = st.createLocalBackup();
+      if (isTauriRuntime() && st.workspaceFolder) {
+        try {
+          const prefabJson = JSON.stringify(
+            buildLuminaPrefabManifest(
+              st.projectName,
+              st.objects,
+              st.textures,
+              st.shaders,
+              st.prefabMeta,
+              st.lodConfig
+            ),
+            null,
+            2
+          );
+          await saveWorkspaceFolder({
+            folderPath: st.workspaceFolder,
+            projectJson: entry.dataJson,
+            prefabJson,
+            createBackup: true,
+            maxBackups: st.maxBackups,
+          });
+          setLastAutosaveAt(new Date().toISOString());
+        } catch {
+          // Local backup already created
+        }
+      }
+    }, ms);
+    return () => window.clearInterval(id);
+  }, [autosaveEnabled, autosaveIntervalSec, setLastAutosaveAt]);
 
   // Sync compact scene snapshot to Rust MCP server whenever scene changes
   useEffect(() => {
@@ -274,6 +411,35 @@ export const App: React.FC = () => {
 
   const handleQuickSave = async () => {
     const entry = saveCurrentProject();
+    createLocalBackup();
+    const st = useStudioStore.getState();
+    if (isTauriRuntime() && st.workspaceFolder) {
+      try {
+        const prefabJson = JSON.stringify(
+          buildLuminaPrefabManifest(
+            st.projectName,
+            st.objects,
+            st.textures,
+            st.shaders,
+            st.prefabMeta,
+            st.lodConfig
+          ),
+          null,
+          2
+        );
+        await saveWorkspaceFolder({
+          folderPath: st.workspaceFolder,
+          projectJson: entry.dataJson,
+          prefabJson,
+          createBackup: true,
+          maxBackups: st.maxBackups,
+        });
+        st.setStatusMessage(`Saved workspace & backup → ${st.workspaceFolder}`);
+        return;
+      } catch {
+        // Fallback below
+      }
+    }
     if (saveDirectory && directSaveToFolder) {
       try {
         await saveTextFile(
@@ -287,6 +453,18 @@ export const App: React.FC = () => {
       }
     }
   };
+
+  // Global Ctrl+S Save shortcut
+  useEffect(() => {
+    const onSaveKey = (ev: KeyboardEvent) => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.code === 'KeyS') {
+        ev.preventDefault();
+        handleQuickSave();
+      }
+    };
+    window.addEventListener('keydown', onSaveKey);
+    return () => window.removeEventListener('keydown', onSaveKey);
+  }, [workspaceFolder, saveDirectory, directSaveToFolder]);
 
   if (showMainMenu) {
     return (
@@ -367,13 +545,22 @@ export const App: React.FC = () => {
           </button>
           <button
             className="btn sm"
+            onClick={() => setActiveTab('assets')}
+            title={`LuminaEngine Live Link (ws://127.0.0.1:${liveLinkPort}) — ${liveLinkClients} connected`}
+          >
+            <Radio size={13} />
+            <span className={`status-dot ${liveLinkRunning ? 'on' : 'off'}`} />
+            {liveLinkClients > 0 && <span style={{ fontSize: 10.5 }}>{liveLinkClients}</span>}
+          </button>
+          <button
+            className="btn sm"
             onClick={() => setSettingsOpen(true)}
             title="Settings, Save Folder, MCP Server & Primitives"
           >
             <Settings size={13} />
             {mcpRunning && <span className="status-dot on" />}
           </button>
-          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>v0.3.4</span>
+          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>v0.5.0</span>
         </div>
       </header>
 

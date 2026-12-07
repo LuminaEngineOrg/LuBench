@@ -14,7 +14,13 @@ import {
   Upload,
 } from 'lucide-react';
 import { useStudioStore } from '../store/useStudioStore';
-import { isTauriRuntime, listFilesInDir, readTextFromDisk } from '../utils/tauriBridge';
+import {
+  isTauriRuntime,
+  listFilesInDir,
+  openWorkspaceFolder,
+  pickSaveFolder,
+  readTextFromDisk,
+} from '../utils/tauriBridge';
 import { saveTextFile } from '../utils/exporters';
 
 interface DiskProjectInfo {
@@ -33,6 +39,10 @@ export const MainMenu: React.FC = () => {
     directSaveToFolder,
     mcpRunning,
     mcpPort,
+    liveLinkRunning,
+    liveLinkPort,
+    liveLinkClients,
+    setWorkspaceFolder,
     createNewBlankProject,
     spawnBuiltinModel,
     saveCurrentProject,
@@ -102,6 +112,23 @@ export const MainMenu: React.FC = () => {
     }
   };
 
+  const handleOpenWorkspaceDir = async () => {
+    if (!isTauriRuntime()) {
+      fileInputRef.current?.click();
+      return;
+    }
+    const picked = await pickSaveFolder();
+    if (!picked) return;
+    try {
+      const res = await openWorkspaceFolder(picked);
+      setWorkspaceFolder(res.folderPath);
+      loadProjectJson(res.projectJson);
+      setShowMainMenu(false);
+    } catch (err) {
+      setStatusMessage(`Failed to open workspace: ${String(err)}`);
+    }
+  };
+
   const currentTris = objects.reduce(
     (sum, o) => sum + (o.customMesh ? Math.floor(o.customMesh.positions.length / 9) : 0),
     0
@@ -113,10 +140,17 @@ export const MainMenu: React.FC = () => {
         <div className="brand">
           <div className="brand-badge">LB</div>
           <span>LuBench Studio</span>
-          <span className="badge-pill">v0.3.4</span>
+          <span className="badge-pill">v0.5.0</span>
         </div>
 
         <div className="topbar-right">
+          <span
+            className="badge-pill"
+            title={`LuminaEngine Live Link: ws://127.0.0.1:${liveLinkPort} (${liveLinkClients} clients)`}
+          >
+            <span className={`status-dot ${liveLinkRunning ? 'on' : 'off'}`} />
+            LiveLink {liveLinkRunning ? `:${liveLinkPort}` : 'OFF'}
+          </span>
           <span className="badge-pill" title={`MCP Endpoint: http://127.0.0.1:${mcpPort}/mcp`}>
             <span className={`status-dot ${mcpRunning ? 'on' : 'off'}`} />
             MCP {mcpRunning ? `:${mcpPort}` : 'OFF'}
@@ -225,14 +259,17 @@ export const MainMenu: React.FC = () => {
 
           <div className="menu-action-card">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 14 }}>
-              <FolderOpen size={16} /> Load Project File
+              <FolderOpen size={16} /> Open .lubench Workspace
             </div>
             <div style={{ color: 'var(--text-muted)', fontSize: 12, flex: 1 }}>
-              Open any previously exported <code>.lubench.json</code> project file or configure your Save Folder & MCP server.
+              Open a structured <code>.lubench</code> project folder with rolling backups or load a standalone <code>.lubench.json</code> file.
             </div>
             <div style={{ display: 'flex', gap: 6 }}>
-              <button className="btn" style={{ flex: 1 }} onClick={() => fileInputRef.current?.click()}>
-                <Upload size={13} /> Load .lubench.json
+              <button className="btn primary" style={{ flex: 1 }} onClick={handleOpenWorkspaceDir}>
+                <FolderOpen size={13} /> Open Folder
+              </button>
+              <button className="btn" onClick={() => fileInputRef.current?.click()} title="Import .lubench.json file">
+                <Upload size={13} /> File
               </button>
               <button className="btn" onClick={() => setSettingsOpen(true)}>
                 <Settings size={13} />

@@ -2,6 +2,22 @@ import { create } from 'zustand';
 import * as THREE from 'three';
 import { SHADER_PRESETS } from '../utils/shaderPresets';
 import {
+  compileShaderGraph,
+  SHADER_GRAPH_PRESETS,
+  type ShaderGraphData,
+} from '../utils/shaderGraph';
+import type { HdriPresetId, ToneMappingId } from '../utils/environmentManager';
+import {
+  persistCustomMaterialLibrary,
+  readCustomMaterialLibrary,
+  type MaterialLibraryItem,
+} from '../utils/materialLibrary';
+import {
+  generateLodMesh,
+  optimizeEditableMesh,
+  type LodConfig,
+} from '../utils/lodAndPhysics';
+import {
   deriveNormalAndRoughnessFromCanvas,
   generateTextureMaps,
   type TexturePattern,
@@ -32,7 +48,8 @@ export type EditSubMode = 'vertex' | 'edge' | 'face';
 export type PrimitiveType = 'box' | 'sphere' | 'cylinder' | 'cone' | 'torus' | 'plane' | 'icosahedron';
 export type TransformMode = 'translate' | 'rotate' | 'scale';
 export type TransformSpace = 'world' | 'local';
-export type ColliderType = 'none' | 'box' | 'sphere';
+export type ColliderType = 'none' | 'box' | 'sphere' | 'capsule' | 'convex_hull';
+export type RigidBodyType = 'static' | 'dynamic' | 'kinematic';
 export type JointType = 'none' | 'weld' | 'hinge' | 'wheel' | 'slider' | 'lever' | 'spring';
 export type LightingPresetId = 'studio' | 'daylight' | 'sunset' | 'cyber' | 'noir' | 'flat';
 
@@ -73,7 +90,37 @@ export interface ObjectMaterial {
 
 export interface ObjectCollider {
   type: ColliderType;
-  bodyType: 'static' | 'dynamic';
+  bodyType: RigidBodyType;
+  mass?: number;
+  useGravity?: boolean;
+  friction?: number;
+  restitution?: number;
+  linearDamping?: number;
+  isTrigger?: boolean;
+  offset?: Vec3Tuple;
+  capsuleRadius?: number;
+  capsuleHeight?: number;
+}
+
+export interface PrefabMetadata {
+  category: string;
+  version: string;
+  author: string;
+  tags: string[];
+  notes: string;
+}
+
+export interface LocalBackupEntry {
+  id: string;
+  timestamp: string;
+  projectName: string;
+  objectCount: number;
+  dataJson: string;
+}
+
+export interface LiveLinkLogItem {
+  ts: string;
+  message: string;
 }
 
 export interface SceneObject {
@@ -90,6 +137,8 @@ export interface SceneObject {
   material: ObjectMaterial;
   collider: ObjectCollider;
   joint: ObjectJoint;
+  tags?: string[];
+  customProps?: Record<string, string | number | boolean>;
 }
 
 export interface CustomPrimitiveAsset {
@@ -136,6 +185,10 @@ export interface ShaderAsset {
   vertexShader: string;
   fragmentShader: string;
   uniforms: ShaderUniformsState;
+  sourceMode?: 'graph' | 'code';
+  graph?: ShaderGraphData;
+  textureId?: string | null;
+  tags?: string[];
 }
 
 export interface HistoryEntry {
@@ -201,9 +254,26 @@ interface StudioState {
   showGrid: boolean;
   showAxes: boolean;
   showJoints: boolean;
+  showColliders: boolean;
   rigTestMode: boolean;
   rigPlaying: boolean;
   statusMessage: string;
+
+  // Stage 4: Prefab Metadata, LODs, Live Link & Workspace Autosave
+  prefabMeta: PrefabMetadata;
+  lodConfig: LodConfig;
+  liveLinkPort: number;
+  liveLinkRunning: boolean;
+  liveLinkClients: number;
+  liveLinkAutoSync: boolean;
+  liveLinkBroadcastCount: number;
+  liveLinkLog: LiveLinkLogItem[];
+  workspaceFolder: string;
+  autosaveEnabled: boolean;
+  autosaveIntervalSec: number;
+  maxBackups: number;
+  lastAutosaveAt: string | null;
+  localBackups: LocalBackupEntry[];
 
   // Edit mode sub-element selections
   selectedVertexKeys: string[];
@@ -224,15 +294,31 @@ interface StudioState {
   paintOpacity: number;
   paintOnlySelectedFace: boolean;
 
-  // Lighting controls
+  // Lighting, HDRI Environment & Post-Processing controls
   lightingPreset: LightingPresetId;
   lightIntensity: number;
   ambientIntensity: number;
   lightAngle: number;
   shadowsEnabled: boolean;
+  shadowCatcherEnabled: boolean;
+  hdriPreset: HdriPresetId;
+  customHdriUrl: string | null;
+  customHdriIsHdr: boolean;
+  customHdriName: string;
+  envIntensity: number;
+  envRotation: number;
+  showEnvBackground: boolean;
+  toneMapping: ToneMappingId;
+  exposure: number;
+  bloomEnabled: boolean;
+  bloomStrength: number;
+  bloomThreshold: number;
+  bloomRadius: number;
 
   // Libraries
   customPrimitives: CustomPrimitiveAsset[];
+  customMaterialLibrary: MaterialLibraryItem[];
+  materialDrawerOpen: boolean;
   textures: TextureAsset[];
   activeTextureId: string;
   shaders: ShaderAsset[];
@@ -272,6 +358,7 @@ interface StudioState {
   toggleGrid: () => void;
   toggleAxes: () => void;
   toggleShowJoints: () => void;
+  toggleShowColliders: () => void;
   toggleRigTestMode: () => void;
   toggleRigPlaying: () => void;
   resetAllJoints: () => void;
@@ -299,6 +386,20 @@ interface StudioState {
   setAmbientIntensity: (v: number) => void;
   setLightAngle: (v: number) => void;
   setShadowsEnabled: (v: boolean) => void;
+  setShadowCatcherEnabled: (v: boolean) => void;
+  setHdriPreset: (preset: HdriPresetId) => void;
+  setCustomHdri: (url: string, isHdr: boolean, name: string) => void;
+  setEnvIntensity: (v: number) => void;
+  setEnvRotation: (deg: number) => void;
+  setShowEnvBackground: (v: boolean) => void;
+  setToneMapping: (tm: ToneMappingId) => void;
+  setExposure: (v: number) => void;
+  setBloomEnabled: (v: boolean) => void;
+  setBloomStrength: (v: number) => void;
+  setBloomThreshold: (v: number) => void;
+  setBloomRadius: (v: number) => void;
+  toggleMaterialDrawer: () => void;
+  setMaterialDrawerOpen: (open: boolean) => void;
 
   pushUndoSnapshot: (label?: string) => void;
   undo: () => void;
@@ -330,7 +431,27 @@ interface StudioState {
   updateObjectMaterial: (id: string, patch: Partial<ObjectMaterial>) => void;
   updateObjectCollider: (id: string, patch: Partial<ObjectCollider>) => void;
   updateObjectJoint: (id: string, patch: Partial<ObjectJoint>) => void;
+  updateObjectTags: (id: string, tags: string[]) => void;
+  setObjectCustomProp: (id: string, key: string, value: string | number | boolean) => void;
+  removeObjectCustomProp: (id: string, key: string) => void;
   weldObjectsToActive: (ids: string[]) => void;
+
+  // Stage 4: Prefab, LOD, Optimizer, Live Link & Workspace actions
+  updatePrefabMeta: (patch: Partial<PrefabMetadata>) => void;
+  updateLodConfig: (patch: Partial<LodConfig>) => void;
+  optimizeObjectMesh: (objectId: string, decimateRatio?: number) => void;
+  optimizeAllMeshes: (decimateRatio?: number) => void;
+  setLiveLinkPort: (port: number) => void;
+  setLiveLinkStatusState: (running: boolean, clients: number, broadcastCount?: number) => void;
+  setLiveLinkAutoSync: (v: boolean) => void;
+  appendLiveLinkLog: (message: string) => void;
+  setWorkspaceFolder: (folder: string) => void;
+  setAutosaveEnabled: (v: boolean) => void;
+  setAutosaveIntervalSec: (sec: number) => void;
+  setMaxBackups: (count: number) => void;
+  setLastAutosaveAt: (iso: string) => void;
+  createLocalBackup: (reason?: string) => LocalBackupEntry;
+  restoreLocalBackup: (backupId: string) => void;
 
   // Custom Primitives & Standard Library
   saveObjectAsPrimitive: (objectId: string, customName?: string) => CustomPrimitiveAsset | null;
@@ -364,9 +485,24 @@ interface StudioState {
 
   selectShader: (id: string) => void;
   addShaderFromPreset: (presetIndex: number) => void;
+  addShaderFromGraphPreset: (presetIndex: number) => ShaderAsset;
+  duplicateShader: (id: string) => void;
+  removeShader: (id: string) => void;
   updateShader: (id: string, patch: Partial<ShaderAsset>) => void;
   updateShaderUniforms: (id: string, patch: Partial<ShaderUniformsState>) => void;
   applyShaderToSelected: (shaderId: string) => void;
+  applyLibraryItemToObject: (item: MaterialLibraryItem, targetObjectId?: string | null) => void;
+  saveObjectMaterialToLibrary: (
+    objectId: string,
+    name: string,
+    tags: string[]
+  ) => MaterialLibraryItem | null;
+  saveShaderToLibrary: (
+    shaderId: string,
+    name: string,
+    tags: string[]
+  ) => MaterialLibraryItem | null;
+  removeCustomLibraryItem: (itemId: string) => void;
 }
 
 let uidCounter = 10;
@@ -424,6 +560,31 @@ function persistSavedProjects(list: SavedProjectEntry[]) {
   }
 }
 
+function readLocalBackups(): LocalBackupEntry[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem('lubench_local_backups');
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistLocalBackups(list: LocalBackupEntry[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem('lubench_local_backups', JSON.stringify(list));
+  } catch {
+    try {
+      window.localStorage.setItem('lubench_local_backups', JSON.stringify(list.slice(0, 4)));
+    } catch {
+      // Ignore quota errors
+    }
+  }
+}
+
 function applyThemeToDom(theme: StudioTheme) {
   if (typeof document !== 'undefined') {
     document.documentElement.setAttribute('data-theme', theme);
@@ -454,7 +615,12 @@ function cloneObjectsSnapshot(objects: SceneObject[]): SceneObject[] {
     rotation: { ...o.rotation },
     scale: { ...o.scale },
     material: { ...o.material },
-    collider: { ...o.collider },
+    collider: {
+      ...o.collider,
+      offset: o.collider.offset ? { ...o.collider.offset } : undefined,
+    },
+    tags: o.tags ? [...o.tags] : undefined,
+    customProps: o.customProps ? { ...o.customProps } : undefined,
     joint: o.joint
       ? {
           ...o.joint,
@@ -478,7 +644,12 @@ function cloneHistoryEntry(
     label,
     objects: cloneObjectsSnapshot(state.objects),
     textures: state.textures.map((t) => ({ ...t })),
-    shaders: state.shaders.map((s) => ({ ...s, uniforms: { ...s.uniforms } })),
+    shaders: state.shaders.map((s) => ({
+      ...s,
+      uniforms: { ...s.uniforms },
+      graph: s.graph ? JSON.parse(JSON.stringify(s.graph)) : undefined,
+      tags: s.tags ? [...s.tags] : undefined,
+    })),
   };
 }
 
@@ -522,13 +693,31 @@ const initialTexture: TextureAsset = {
   ...initialMaps,
 };
 
-const initialShaders: ShaderAsset[] = SHADER_PRESETS.map((preset, idx) => ({
-  id: `shd_${idx + 1}`,
-  name: preset.name,
-  vertexShader: preset.vertexShader,
-  fragmentShader: preset.fragmentShader,
-  uniforms: { ...preset.uniforms },
-}));
+const defaultGraphPreset = SHADER_GRAPH_PRESETS[0];
+const defaultGraphCompiled = compileShaderGraph(defaultGraphPreset.graph);
+
+const initialShaders: ShaderAsset[] = [
+  {
+    id: 'shd_1',
+    name: defaultGraphPreset.name,
+    vertexShader: defaultGraphCompiled.vertexShader,
+    fragmentShader: defaultGraphCompiled.fragmentShader,
+    uniforms: { ...defaultGraphPreset.uniforms },
+    sourceMode: 'graph',
+    graph: JSON.parse(JSON.stringify(defaultGraphPreset.graph)),
+    textureId: defaultGraphCompiled.textureId,
+    tags: [...defaultGraphPreset.tags],
+  },
+  ...SHADER_PRESETS.map((preset, idx) => ({
+    id: `shd_${idx + 2}`,
+    name: preset.name,
+    vertexShader: preset.vertexShader,
+    fragmentShader: preset.fragmentShader,
+    uniforms: { ...preset.uniforms },
+    sourceMode: 'code' as const,
+    tags: ['glsl', 'preset'],
+  })),
+];
 
 const initialObjects: SceneObject[] = [
   {
@@ -644,9 +833,37 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   showGrid: true,
   showAxes: true,
   showJoints: true,
+  showColliders: false,
   rigTestMode: false,
   rigPlaying: false,
-  statusMessage: 'Ready — LuBench v0.2.3 (Joints, Welds, Hinges, Wheels, Levers & Live Rig Test)',
+  statusMessage: 'Ready — LuBench v0.5.0 (Game Prefabs, LODs, Live Link & .lubench Workspace)',
+
+  prefabMeta: {
+    category: 'Props',
+    version: '1.0.0',
+    author: '',
+    tags: ['game-ready', 'lumina'],
+    notes: '',
+  },
+  lodConfig: {
+    enabled: true,
+    lod1Ratio: 0.5,
+    lod2Ratio: 0.22,
+    lod1Distance: 15,
+    lod2Distance: 35,
+  },
+  liveLinkPort: Number(readStorage('lubench_livelink_port', '47822')) || 47822,
+  liveLinkRunning: false,
+  liveLinkClients: 0,
+  liveLinkAutoSync: readStorage('lubench_livelink_autosync', 'true') === 'true',
+  liveLinkBroadcastCount: 0,
+  liveLinkLog: [],
+  workspaceFolder: readStorage('lubench_workspace_folder', ''),
+  autosaveEnabled: readStorage('lubench_autosave_enabled', 'true') === 'true',
+  autosaveIntervalSec: Number(readStorage('lubench_autosave_interval', '60')) || 60,
+  maxBackups: Number(readStorage('lubench_max_backups', '10')) || 10,
+  lastAutosaveAt: null,
+  localBackups: readLocalBackups(),
 
   selectedVertexKeys: [],
   selectedEdgeKeys: [],
@@ -669,8 +886,24 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   ambientIntensity: 0.75,
   lightAngle: 45,
   shadowsEnabled: true,
+  shadowCatcherEnabled: true,
+  hdriPreset: 'studio_softbox',
+  customHdriUrl: null,
+  customHdriIsHdr: false,
+  customHdriName: '',
+  envIntensity: 1.0,
+  envRotation: 0,
+  showEnvBackground: false,
+  toneMapping: 'aces',
+  exposure: 1.05,
+  bloomEnabled: false,
+  bloomStrength: 0.45,
+  bloomThreshold: 0.85,
+  bloomRadius: 0.4,
 
   customPrimitives: readStoredPrimitives(),
+  customMaterialLibrary: readCustomMaterialLibrary(),
+  materialDrawerOpen: false,
   textures: [initialTexture],
   activeTextureId: initialTexture.id,
   shaders: initialShaders,
@@ -924,6 +1157,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   toggleGrid: () => set((s) => ({ showGrid: !s.showGrid })),
   toggleAxes: () => set((s) => ({ showAxes: !s.showAxes })),
   toggleShowJoints: () => set((s) => ({ showJoints: !s.showJoints })),
+  toggleShowColliders: () =>
+    set((s) => ({
+      showColliders: !s.showColliders,
+      statusMessage: !s.showColliders
+        ? 'Physics Colliders visualization ON (Box / Sphere / Capsule / Convex Hull)'
+        : 'Physics Colliders visualization OFF',
+    })),
   toggleRigTestMode: () =>
     set((s) => ({
       rigTestMode: !s.rigTestMode,
@@ -971,13 +1211,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setPaintOnlySelectedFace: (paintOnlySelectedFace) => set({ paintOnlySelectedFace }),
 
   setLightingPreset: (lightingPreset) => {
-    const defaults: Record<LightingPresetId, { key: number; amb: number; angle: number }> = {
-      studio: { key: 1.35, amb: 0.75, angle: 45 },
-      daylight: { key: 1.8, amb: 1.0, angle: 30 },
-      sunset: { key: 1.65, amb: 0.65, angle: 120 },
-      cyber: { key: 1.4, amb: 0.45, angle: 210 },
-      noir: { key: 2.1, amb: 0.2, angle: 315 },
-      flat: { key: 0.25, amb: 2.0, angle: 0 },
+    const defaults: Record<
+      LightingPresetId,
+      { key: number; amb: number; angle: number; hdri: HdriPresetId }
+    > = {
+      studio: { key: 1.35, amb: 0.75, angle: 45, hdri: 'studio_softbox' },
+      daylight: { key: 1.8, amb: 1.0, angle: 30, hdri: 'daylight_sky' },
+      sunset: { key: 1.65, amb: 0.65, angle: 120, hdri: 'sunset_golden' },
+      cyber: { key: 1.4, amb: 0.45, angle: 210, hdri: 'neon_garage' },
+      noir: { key: 2.1, amb: 0.2, angle: 315, hdri: 'night_moon' },
+      flat: { key: 0.25, amb: 2.0, angle: 0, hdri: 'none' },
     };
     const d = defaults[lightingPreset];
     set({
@@ -985,6 +1228,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       lightIntensity: d.key,
       ambientIntensity: d.amb,
       lightAngle: d.angle,
+      hdriPreset: d.hdri,
       statusMessage: `Lighting preset: ${lightingPreset}`,
     });
   },
@@ -992,6 +1236,30 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setAmbientIntensity: (ambientIntensity) => set({ ambientIntensity }),
   setLightAngle: (lightAngle) => set({ lightAngle }),
   setShadowsEnabled: (shadowsEnabled) => set({ shadowsEnabled }),
+  setShadowCatcherEnabled: (shadowCatcherEnabled) => set({ shadowCatcherEnabled }),
+  setHdriPreset: (hdriPreset) =>
+    set({ hdriPreset, statusMessage: `Environment HDRI: ${hdriPreset.replace(/_/g, ' ')}` }),
+  setCustomHdri: (url, isHdr, name) =>
+    set({
+      customHdriUrl: url,
+      customHdriIsHdr: isHdr,
+      customHdriName: name,
+      hdriPreset: 'custom',
+      statusMessage: `Loaded custom HDRI: ${name}`,
+    }),
+  setEnvIntensity: (envIntensity) => set({ envIntensity }),
+  setEnvRotation: (envRotation) => set({ envRotation }),
+  setShowEnvBackground: (showEnvBackground) => set({ showEnvBackground }),
+  setToneMapping: (toneMapping) =>
+    set({ toneMapping, statusMessage: `Tone Mapping: ${toneMapping.toUpperCase()}` }),
+  setExposure: (exposure) => set({ exposure }),
+  setBloomEnabled: (bloomEnabled) =>
+    set({ bloomEnabled, statusMessage: `Bloom Post-Processing ${bloomEnabled ? 'ON' : 'OFF'}` }),
+  setBloomStrength: (bloomStrength) => set({ bloomStrength }),
+  setBloomThreshold: (bloomThreshold) => set({ bloomThreshold }),
+  setBloomRadius: (bloomRadius) => set({ bloomRadius }),
+  toggleMaterialDrawer: () => set((s) => ({ materialDrawerOpen: !s.materialDrawerOpen })),
+  setMaterialDrawerOpen: (materialDrawerOpen) => set({ materialDrawerOpen }),
 
   pushUndoSnapshot: (label = 'Edit') =>
     set((s) => ({
@@ -1365,6 +1633,182 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       ),
     })),
 
+  updateObjectTags: (id, tags) =>
+    set((s) => ({
+      objects: s.objects.map((o) => (o.id === id ? { ...o, tags } : o)),
+    })),
+
+  setObjectCustomProp: (id, key, value) => {
+    const cleanKey = key.trim();
+    if (!cleanKey) return;
+    set((s) => ({
+      objects: s.objects.map((o) =>
+        o.id === id
+          ? { ...o, customProps: { ...(o.customProps ?? {}), [cleanKey]: value } }
+          : o
+      ),
+    }));
+  },
+
+  removeObjectCustomProp: (id, key) =>
+    set((s) => ({
+      objects: s.objects.map((o) => {
+        if (o.id !== id || !o.customProps) return o;
+        const next = { ...o.customProps };
+        delete next[key];
+        return { ...o, customProps: next };
+      }),
+    })),
+
+  updatePrefabMeta: (patch) =>
+    set((s) => ({ prefabMeta: { ...s.prefabMeta, ...patch } })),
+
+  updateLodConfig: (patch) =>
+    set((s) => ({ lodConfig: { ...s.lodConfig, ...patch } })),
+
+  optimizeObjectMesh: (objectId, decimateRatio) => {
+    const st = get();
+    const obj = st.objects.find((o) => o.id === objectId);
+    if (!obj) return;
+    get().pushUndoSnapshot(`Optimize "${obj.name}"`);
+    const base = evaluateModifierStack(obj, st.objects);
+    const cleaned = optimizeEditableMesh(base);
+    const finalMesh =
+      typeof decimateRatio === 'number' && decimateRatio < 0.99
+        ? generateLodMesh(cleaned.mesh, decimateRatio)
+        : cleaned.mesh;
+    const beforeTris = Math.floor(base.positions.length / 9);
+    const afterTris = Math.floor(finalMesh.positions.length / 9);
+    set((s) => ({
+      objects: s.objects.map((o) =>
+        o.id === objectId ? { ...o, customMesh: finalMesh, modifiers: [] } : o
+      ),
+      statusMessage: `Optimized "${obj.name}": ${beforeTris} → ${afterTris} tris (welded ${cleaned.weldedVertices} verts, stripped ${cleaned.removedTriangles} deg tris)`,
+    }));
+  },
+
+  optimizeAllMeshes: (decimateRatio) => {
+    const st = get();
+    if (st.objects.length === 0) return;
+    get().pushUndoSnapshot('Optimize all meshes');
+    let totalBefore = 0;
+    let totalAfter = 0;
+    const nextObjects = st.objects.map((obj) => {
+      if (!obj.visible) return obj;
+      const base = evaluateModifierStack(obj, st.objects);
+      const beforeTris = Math.floor(base.positions.length / 9);
+      totalBefore += beforeTris;
+      const cleaned = optimizeEditableMesh(base);
+      const finalMesh =
+        typeof decimateRatio === 'number' && decimateRatio < 0.99
+          ? generateLodMesh(cleaned.mesh, decimateRatio)
+          : cleaned.mesh;
+      totalAfter += Math.floor(finalMesh.positions.length / 9);
+      return { ...obj, customMesh: finalMesh, modifiers: [] };
+    });
+    set({
+      objects: nextObjects,
+      statusMessage: `Optimized all visible meshes: ${totalBefore.toLocaleString()} → ${totalAfter.toLocaleString()} tris`,
+    });
+  },
+
+  setLiveLinkPort: (port) => {
+    const clamped = Math.max(1024, Math.min(65535, Math.round(port)));
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('lubench_livelink_port', String(clamped));
+    }
+    set({ liveLinkPort: clamped });
+  },
+
+  setLiveLinkStatusState: (liveLinkRunning, liveLinkClients, broadcastCount) =>
+    set((s) => ({
+      liveLinkRunning,
+      liveLinkClients,
+      liveLinkBroadcastCount:
+        typeof broadcastCount === 'number' ? broadcastCount : s.liveLinkBroadcastCount,
+    })),
+
+  setLiveLinkAutoSync: (liveLinkAutoSync) => {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('lubench_livelink_autosync', String(liveLinkAutoSync));
+    }
+    set({ liveLinkAutoSync });
+  },
+
+  appendLiveLinkLog: (message) =>
+    set((s) => ({
+      liveLinkLog: [
+        { ts: new Date().toLocaleTimeString(), message },
+        ...s.liveLinkLog.slice(0, 29),
+      ],
+    })),
+
+  setWorkspaceFolder: (workspaceFolder) => {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('lubench_workspace_folder', workspaceFolder);
+    }
+    set({
+      workspaceFolder,
+      statusMessage: workspaceFolder
+        ? `Workspace folder: ${workspaceFolder}`
+        : 'Cleared workspace folder',
+    });
+  },
+
+  setAutosaveEnabled: (autosaveEnabled) => {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('lubench_autosave_enabled', String(autosaveEnabled));
+    }
+    set({ autosaveEnabled });
+  },
+
+  setAutosaveIntervalSec: (sec) => {
+    const clamped = Math.max(15, Math.min(600, Math.round(sec)));
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('lubench_autosave_interval', String(clamped));
+    }
+    set({ autosaveIntervalSec: clamped });
+  },
+
+  setMaxBackups: (count) => {
+    const clamped = Math.max(1, Math.min(50, Math.round(count)));
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('lubench_max_backups', String(clamped));
+    }
+    set({ maxBackups: clamped });
+  },
+
+  setLastAutosaveAt: (lastAutosaveAt) => set({ lastAutosaveAt }),
+
+  createLocalBackup: (reason) => {
+    const st = get();
+    const dataJson = st.serializeProject();
+    const entry: LocalBackupEntry = {
+      id: `bkp_${Date.now().toString(36)}`,
+      timestamp: new Date().toISOString(),
+      projectName: st.projectName,
+      objectCount: st.objects.length,
+      dataJson,
+    };
+    const next = [entry, ...st.localBackups].slice(0, Math.max(1, st.maxBackups));
+    persistLocalBackups(next);
+    set({
+      localBackups: next,
+      lastAutosaveAt: entry.timestamp,
+      ...(reason ? { statusMessage: reason } : {}),
+    });
+    return entry;
+  },
+
+  restoreLocalBackup: (backupId) => {
+    const entry = get().localBackups.find((b) => b.id === backupId);
+    if (!entry) return;
+    get().loadProjectJson(entry.dataJson);
+    set({
+      statusMessage: `Restored backup "${entry.projectName}" (${new Date(entry.timestamp).toLocaleTimeString()})`,
+    });
+  },
+
   updateObjectJoint: (id, patch) =>
     set((s) => {
       if (
@@ -1544,8 +1988,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     return JSON.stringify(
       {
         format: 'lubench-project',
-        version: '0.2.1',
+        version: '0.5.0',
         projectName: st.projectName,
+        prefabMeta: st.prefabMeta,
+        lodConfig: st.lodConfig,
         objects: st.objects,
         textures: st.textures,
         shaders: st.shaders,
@@ -1575,6 +2021,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       : get().shaders;
     set({
       projectName: typeof parsed.projectName === 'string' ? parsed.projectName : 'LoadedProject',
+      ...(parsed.prefabMeta ? { prefabMeta: { ...get().prefabMeta, ...parsed.prefabMeta } } : {}),
+      ...(parsed.lodConfig ? { lodConfig: { ...get().lodConfig, ...parsed.lodConfig } } : {}),
       objects: loadedObjects,
       textures: loadedTextures,
       shaders: loadedShaders,
@@ -1857,7 +2305,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   selectShader: (activeShaderId) => set({ activeShaderId }),
 
   addShaderFromPreset: (presetIndex) => {
-    get().pushUndoSnapshot('Add shader');
+    get().pushUndoSnapshot('Add GLSL shader');
     const preset = SHADER_PRESETS[presetIndex] ?? SHADER_PRESETS[0];
     const id = nextId('shd');
     const shader: ShaderAsset = {
@@ -1866,11 +2314,77 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       vertexShader: preset.vertexShader,
       fragmentShader: preset.fragmentShader,
       uniforms: { ...preset.uniforms },
+      sourceMode: 'code',
+      tags: ['glsl'],
     };
     set((s) => ({
       shaders: [...s.shaders, shader],
       activeShaderId: id,
-      statusMessage: `Created shader ${shader.name}`,
+      statusMessage: `Created GLSL shader "${shader.name}"`,
+    }));
+  },
+
+  addShaderFromGraphPreset: (presetIndex) => {
+    get().pushUndoSnapshot('Add Shader Graph');
+    const preset = SHADER_GRAPH_PRESETS[presetIndex] ?? SHADER_GRAPH_PRESETS[0];
+    const graphCopy: ShaderGraphData = JSON.parse(JSON.stringify(preset.graph));
+    const compiled = compileShaderGraph(graphCopy);
+    const id = nextId('shd');
+    const shader: ShaderAsset = {
+      id,
+      name: `${preset.name}_${get().shaders.length + 1}`,
+      vertexShader: compiled.vertexShader,
+      fragmentShader: compiled.fragmentShader,
+      uniforms: { ...preset.uniforms },
+      sourceMode: 'graph',
+      graph: graphCopy,
+      textureId: compiled.textureId,
+      tags: [...preset.tags],
+    };
+    set((s) => ({
+      shaders: [...s.shaders, shader],
+      activeShaderId: id,
+      statusMessage: `Created Shader Graph "${shader.name}"`,
+    }));
+    return shader;
+  },
+
+  duplicateShader: (id) => {
+    const src = get().shaders.find((s) => s.id === id);
+    if (!src) return;
+    get().pushUndoSnapshot(`Duplicate shader "${src.name}"`);
+    const copyId = nextId('shd');
+    const copy: ShaderAsset = {
+      ...src,
+      id: copyId,
+      name: `${src.name}_Copy`,
+      uniforms: { ...src.uniforms },
+      graph: src.graph ? JSON.parse(JSON.stringify(src.graph)) : undefined,
+      tags: src.tags ? [...src.tags] : undefined,
+    };
+    set((s) => ({
+      shaders: [...s.shaders, copy],
+      activeShaderId: copyId,
+      statusMessage: `Duplicated shader "${copy.name}"`,
+    }));
+  },
+
+  removeShader: (id) => {
+    const st = get();
+    if (st.shaders.length <= 1) {
+      set({ statusMessage: 'Cannot delete the last shader in project' });
+      return;
+    }
+    const target = st.shaders.find((s) => s.id === id);
+    get().pushUndoSnapshot(`Delete shader "${target?.name ?? id}"`);
+    const nextShaders = st.shaders.filter((s) => s.id !== id);
+    set((s) => ({
+      shaders: nextShaders,
+      activeShaderId: s.activeShaderId === id ? nextShaders[0].id : s.activeShaderId,
+      objects: s.objects.map((o) =>
+        o.material.shaderId === id ? { ...o, material: { ...o.material, shaderId: null } } : o
+      ),
+      statusMessage: `Deleted shader "${target?.name ?? id}"`,
     }));
   },
 
@@ -1899,4 +2413,196 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       statusMessage: `Applied shader "${sh?.name ?? shaderId}" to selected object`,
     });
   },
+
+  applyLibraryItemToObject: (item, targetObjectId = null) => {
+    const st = get();
+    const resolvedId = targetObjectId ?? st.selectedObjectId;
+    const obj = resolvedId ? st.objects.find((o) => o.id === resolvedId) : null;
+    if (!obj) {
+      set({ statusMessage: 'Select or drop onto a 3D object first' });
+      return;
+    }
+
+    get().pushUndoSnapshot(`Apply "${item.name}" to ${obj.name}`);
+
+    if (item.kind === 'shader' && item.shader) {
+      // Reuse existing shader in project with same name if present, else add it
+      const existing = st.shaders.find(
+        (s) => s.name === item.name && s.fragmentShader === item.shader!.fragmentShader
+      );
+      let shaderId = existing?.id;
+      if (!shaderId) {
+        shaderId = nextId('shd');
+        const newShader: ShaderAsset = {
+          id: shaderId,
+          name: item.name.replace(/\s+/g, '_'),
+          vertexShader: item.shader.vertexShader,
+          fragmentShader: item.shader.fragmentShader,
+          uniforms: { ...item.shader.uniforms },
+          sourceMode: item.shader.sourceMode ?? (item.shader.graph ? 'graph' : 'code'),
+          graph: item.shader.graph ? JSON.parse(JSON.stringify(item.shader.graph)) : undefined,
+          tags: [...item.tags],
+        };
+        set((s) => ({
+          shaders: [...s.shaders, newShader],
+          activeShaderId: shaderId!,
+        }));
+      }
+      set((s) => ({
+        objects: s.objects.map((o) =>
+          o.id === obj.id ? { ...o, material: { ...o.material, shaderId: shaderId! } } : o
+        ),
+        selectedObjectId: obj.id,
+        selectedObjectIds: [obj.id],
+        statusMessage: `Applied shader "${item.name}" → ${obj.name}`,
+      }));
+      return;
+    }
+
+    if (item.kind === 'pbr' && item.pbr) {
+      const p = item.pbr;
+      let textureId: string | null = null;
+      if (p.proceduralPattern) {
+        const texName = `Lib_${item.name.replace(/\s+/g, '_')}`;
+        const existingTex = get().textures.find((t) => t.name === texName);
+        if (existingTex) {
+          textureId = existingTex.id;
+        } else {
+          const maps = generateTextureMaps({
+            pattern: p.proceduralPattern.pattern,
+            size: 256,
+            colorA: p.proceduralPattern.colorA,
+            colorB: p.proceduralPattern.colorB,
+            scale: p.proceduralPattern.scale,
+            seed: 42,
+            normalStrength: p.proceduralPattern.normalStrength,
+          });
+          const tid = nextId('tex');
+          const newTex: TextureAsset = {
+            id: tid,
+            name: texName,
+            pattern: p.proceduralPattern.pattern,
+            size: 256,
+            colorA: p.proceduralPattern.colorA,
+            colorB: p.proceduralPattern.colorB,
+            scale: p.proceduralPattern.scale,
+            seed: 42,
+            normalStrength: p.proceduralPattern.normalStrength,
+            ...maps,
+          };
+          set((s) => ({ textures: [...s.textures, newTex] }));
+          textureId = tid;
+        }
+      }
+      set((s) => ({
+        objects: s.objects.map((o) =>
+          o.id === obj.id
+            ? {
+                ...o,
+                material: {
+                  ...o.material,
+                  color: p.color,
+                  roughness: p.roughness,
+                  metalness: p.metalness,
+                  emissive: p.emissive,
+                  emissiveIntensity: p.emissiveIntensity,
+                  opacity: p.opacity,
+                  flatShading: p.flatShading ?? false,
+                  textureId,
+                  shaderId: null,
+                },
+              }
+            : o
+        ),
+        selectedObjectId: obj.id,
+        selectedObjectIds: [obj.id],
+        statusMessage: `Applied PBR material "${item.name}" → ${obj.name}`,
+      }));
+    }
+  },
+
+  saveObjectMaterialToLibrary: (objectId, name, tags) => {
+    const obj = get().objects.find((o) => o.id === objectId);
+    if (!obj) return null;
+    const cleanName = name.trim() || `${obj.name} Material`;
+    const cleanTags = tags.map((t) => t.trim().toLowerCase()).filter(Boolean);
+
+    let item: MaterialLibraryItem;
+    if (obj.material.shaderId) {
+      const sh = get().shaders.find((s) => s.id === obj.material.shaderId);
+      if (sh) {
+        return get().saveShaderToLibrary(sh.id, cleanName, cleanTags);
+      }
+    }
+
+    item = {
+      id: `lib_custom_${Date.now().toString(36)}`,
+      name: cleanName,
+      kind: 'pbr',
+      category: 'Custom',
+      tags: cleanTags.length > 0 ? cleanTags : ['custom', 'pbr'],
+      description: `Saved PBR material from "${obj.name}"`,
+      builtin: false,
+      pbr: {
+        color: obj.material.color,
+        roughness: obj.material.roughness,
+        metalness: obj.material.metalness,
+        emissive: obj.material.emissive,
+        emissiveIntensity: obj.material.emissiveIntensity,
+        opacity: obj.material.opacity,
+        flatShading: obj.material.flatShading,
+      },
+    };
+    set((s) => {
+      const next = [item, ...s.customMaterialLibrary];
+      persistCustomMaterialLibrary(next);
+      return {
+        customMaterialLibrary: next,
+        statusMessage: `Saved "${item.name}" to Material Library`,
+      };
+    });
+    return item;
+  },
+
+  saveShaderToLibrary: (shaderId, name, tags) => {
+    const sh = get().shaders.find((s) => s.id === shaderId);
+    if (!sh) return null;
+    const cleanName = name.trim() || sh.name;
+    const cleanTags = tags.map((t) => t.trim().toLowerCase()).filter(Boolean);
+    const item: MaterialLibraryItem = {
+      id: `lib_custom_${Date.now().toString(36)}`,
+      name: cleanName,
+      kind: 'shader',
+      category: 'Custom',
+      tags: cleanTags.length > 0 ? cleanTags : ['custom', sh.graph ? 'graph' : 'glsl'],
+      description: sh.graph ? 'Saved custom Shader Graph' : 'Saved custom GLSL Shader',
+      builtin: false,
+      shader: {
+        vertexShader: sh.vertexShader,
+        fragmentShader: sh.fragmentShader,
+        uniforms: { ...sh.uniforms },
+        graph: sh.graph ? JSON.parse(JSON.stringify(sh.graph)) : undefined,
+        sourceMode: sh.sourceMode ?? (sh.graph ? 'graph' : 'code'),
+      },
+    };
+    set((s) => {
+      const next = [item, ...s.customMaterialLibrary];
+      persistCustomMaterialLibrary(next);
+      return {
+        customMaterialLibrary: next,
+        statusMessage: `Saved shader "${item.name}" to Material Library`,
+      };
+    });
+    return item;
+  },
+
+  removeCustomLibraryItem: (itemId) =>
+    set((s) => {
+      const next = s.customMaterialLibrary.filter((x) => x.id !== itemId);
+      persistCustomMaterialLibrary(next);
+      return {
+        customMaterialLibrary: next,
+        statusMessage: 'Removed custom item from Material Library',
+      };
+    }),
 }));
