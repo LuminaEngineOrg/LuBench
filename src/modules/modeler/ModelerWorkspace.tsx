@@ -1261,6 +1261,7 @@ export const ModelerWorkspace: React.FC = () => {
     const stopFlyMode = () => {
       if (!fly.active) return;
       fly.active = false;
+      fly.keys.clear();
       flyForward.set(0, 0, -1).applyQuaternion(camera.quaternion);
       orbit.target.copy(camera.position).addScaledVector(flyForward, fly.orbitDist);
       orbit.enabled = true;
@@ -1331,9 +1332,15 @@ export const ModelerWorkspace: React.FC = () => {
     };
 
     const onPointerDown = (ev: PointerEvent) => {
+      // Immediately clear focus from any UI button/slider/input/select whenever interacting with 3D viewport!
+      if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+        document.activeElement.blur();
+      }
+
       // Unity Flythrough: Hold RMB
       if (ev.button === 2) {
         ev.preventDefault();
+        ev.stopImmediatePropagation();
         fly.active = true;
         fly.lastX = ev.clientX;
         fly.lastY = ev.clientY;
@@ -1607,17 +1614,24 @@ export const ModelerWorkspace: React.FC = () => {
     window.addEventListener('blur', onWindowBlur);
 
     const onKeyDown = (ev: KeyboardEvent) => {
+      // While flying (RMB held), ALWAYS capture WASD/Q/E/Space/C/Shift regardless of UI focus!
+      if (fly.active) {
+        fly.keys.add(ev.code);
+        if (
+          ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'KeyC', 'Space', 'ShiftLeft', 'ShiftRight'].includes(
+            ev.code
+          )
+        ) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+        return;
+      }
+
       const target = ev.target as HTMLElement | null;
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
 
       fly.keys.add(ev.code);
-
-      if (fly.active) {
-        if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'Space'].includes(ev.code)) {
-          ev.preventDefault();
-        }
-        return;
-      }
 
       if ((ev.ctrlKey || ev.metaKey) && ev.code === 'KeyZ') {
         ev.preventDefault();
@@ -1673,8 +1687,8 @@ export const ModelerWorkspace: React.FC = () => {
       fly.keys.delete(ev.code);
     };
 
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
 
     const resizeObserver = new ResizeObserver(() => {
       const w = container.clientWidth;
@@ -1749,8 +1763,8 @@ export const ModelerWorkspace: React.FC = () => {
     return () => {
       cancelAnimationFrame(rafId);
       resizeObserver.disconnect();
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('blur', onWindowBlur);
