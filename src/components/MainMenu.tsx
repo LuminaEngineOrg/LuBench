@@ -113,7 +113,7 @@ export const MainMenu: React.FC = () => {
         <div className="brand">
           <div className="brand-badge">LB</div>
           <span>LuBench Studio</span>
-          <span className="badge-pill">v0.3.2</span>
+          <span className="badge-pill">v0.3.3</span>
         </div>
 
         <div className="topbar-right">

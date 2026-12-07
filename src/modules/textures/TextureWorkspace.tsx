@@ -155,8 +155,37 @@ export const TextureWorkspace: React.FC = () => {
               className={`list-item ${t.id === active.id ? 'selected' : ''}`}
               onClick={() => selectTexture(t.id)}
             >
-              <span>{t.name}</span>
-              <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>{t.size}px</span>
+              <span style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                {t.albedoDataUrl ? (
+                  <img
+                    src={t.albedoDataUrl}
+                    alt={t.name}
+                    style={{
+                      width: 22,
+                      height: 22,
+                      borderRadius: 4,
+                      objectFit: 'cover',
+                      border: '1px solid var(--border)',
+                      flexShrink: 0,
+                    }}
+                  />
+                ) : (
+                  <span
+                    style={{
+                      width: 22,
+                      height: 22,
+                      borderRadius: 4,
+                      background: t.colorA,
+                      border: '1px solid var(--border)',
+                      flexShrink: 0,
+                    }}
+                  />
+                )}
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {t.name}
+                </span>
+              </span>
+              <span style={{ color: 'var(--text-muted)', fontSize: 11, flexShrink: 0 }}>{t.size}px</span>
             </div>
           ))}
         </div>
@@ -328,21 +357,43 @@ export const TextureWorkspace: React.FC = () => {
             <div>
               <div className="field-row" style={{ marginBottom: 6 }}>
                 <span className="section-title">Normal Map</span>
-                <button className="btn sm" onClick={() => downloadMap(active.normalDataUrl, 'normal')}>
-                  <Download size={12} /> PNG
-                </button>
+                {active.normalDataUrl && (
+                  <button className="btn sm" onClick={() => downloadMap(active.normalDataUrl, 'normal')}>
+                    <Download size={12} /> PNG
+                  </button>
+                )}
               </div>
-              <img src={active.normalDataUrl} alt="Normal Map" className="map-preview-img" />
+              {active.normalDataUrl ? (
+                <img src={active.normalDataUrl} alt="Normal Map" className="map-preview-img" />
+              ) : (
+                <div
+                  className="map-preview-img"
+                  style={{ display: 'grid', placeItems: 'center', color: 'var(--text-muted)', fontSize: 12 }}
+                >
+                  No Normal Map
+                </div>
+              )}
             </div>
 
             <div>
               <div className="field-row" style={{ marginBottom: 6 }}>
                 <span className="section-title">Roughness Map</span>
-                <button className="btn sm" onClick={() => downloadMap(active.roughnessDataUrl, 'roughness')}>
-                  <Download size={12} /> PNG
-                </button>
+                {active.roughnessDataUrl && (
+                  <button className="btn sm" onClick={() => downloadMap(active.roughnessDataUrl, 'roughness')}>
+                    <Download size={12} /> PNG
+                  </button>
+                )}
               </div>
-              <img src={active.roughnessDataUrl} alt="Roughness Map" className="map-preview-img" />
+              {active.roughnessDataUrl ? (
+                <img src={active.roughnessDataUrl} alt="Roughness Map" className="map-preview-img" />
+              ) : (
+                <div
+                  className="map-preview-img"
+                  style={{ display: 'grid', placeItems: 'center', color: 'var(--text-muted)', fontSize: 12 }}
+                >
+                  No Roughness Map
+                </div>
+              )}
             </div>
 
             {extraChannels.map((ch) => (
@@ -422,7 +473,7 @@ export const TextureWorkspace: React.FC = () => {
             whiteSpace: 'nowrap',
           }}
         >
-          Texture Studio v0.3.2 · UV Unwrap · PBR Node Graph (Worker 4K) · Layered 3D Paint · Map Baker
+          Texture Studio v0.3.3 · UV Unwrap · PBR Node Graph (Worker 4K) · Layered 3D Paint · Map Baker
         </div>
       </div>
 

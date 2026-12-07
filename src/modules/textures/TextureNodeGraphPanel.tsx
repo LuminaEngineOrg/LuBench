@@ -13,10 +13,12 @@ import {
 import { useStudioStore } from '../../store/useStudioStore';
 import { ResizableLayout } from '../../components/ResizableLayout';
 import {
+  evaluateTextureGraphRaw,
   getGraphContentSignature,
   rgbaBufferToDataUrl,
   TEXTURE_GRAPH_PRESETS,
   TEXTURE_NODE_DEFS,
+  TextureGraphCache,
   type RawChannelBuffers,
   type TextureGraphData,
   type TextureGraphNode,
@@ -56,7 +58,7 @@ const RgbaCanvas: React.FC<{
 
   useEffect(() => {
     const canvas = ref.current;
-    if (!canvas || !rgba || size <= 0) return;
+    if (!canvas || !rgba || size <= 0 || rgba.length !== size * size * 4) return;
     const targetW = tile2x2 ? size * 2 : size;
     if (canvas.width !== targetW || canvas.height !== targetW) {
       canvas.width = targetW;
@@ -100,7 +102,10 @@ export const TextureNodeGraphPanel: React.FC = () => {
   const [tile2x2, setTile2x2] = useState(false);
   const [exportRes, setExportRes] = useState(1024);
 
-  const [previewData, setPreviewData] = useState<RawChannelBuffers | null>(null);
+  // Instant frame-0 64px preview (~2ms) so previews are NEVER blank even before Worker responds!
+  const [previewData, setPreviewData] = useState<RawChannelBuffers>(() =>
+    evaluateTextureGraphRaw(TEXTURE_GRAPH_PRESETS[0].graph, 64, true)
+  );
   const [bakingRes, setBakingRes] = useState(false);
   const [bakeProgress, setBakeProgress] = useState<{ percent: number; label: string } | null>(null);
 
@@ -115,8 +120,10 @@ export const TextureNodeGraphPanel: React.FC = () => {
     origY: number;
   } | null>(null);
 
-  // Persistent Web Worker + job coalescing refs (NEVER blocks main UI thread!)
+  // Persistent Web Worker + StrictMode-safe job coalescing + automatic main-thread fallback
   const workerRef = useRef<Worker | null>(null);
+  const workerFailedRef = useRef(false);
+  const fallbackCacheRef = useRef<TextureGraphCache>(new TextureGraphCache(64));
   const jobIdRef = useRef(0);
   const previewBusyRef = useRef(false);
   const queuedPreviewRef = useRef<{ graph: TextureGraphData; size: number } | null>(null);
@@ -133,9 +140,17 @@ export const TextureNodeGraphPanel: React.FC = () => {
   // Content-only signature: dragging nodes / panning / renaming NEVER triggers re-evaluation!
   const contentSignature = useMemo(() => getGraphContentSignature(graph), [graph]);
 
+  const runFallbackPreview = (g: TextureGraphData, size: number) => {
+    const res = evaluateTextureGraphRaw(g, size, true, fallbackCacheRef.current);
+    setPreviewData(res);
+  };
+
   const dispatchPreviewJob = (g: TextureGraphData, size: number) => {
     const w = workerRef.current;
-    if (!w) return;
+    if (!w || workerFailedRef.current) {
+      runFallbackPreview(g, size);
+      return;
+    }
     if (previewBusyRef.current) {
       queuedPreviewRef.current = { graph: g, size };
       return;
@@ -148,66 +163,87 @@ export const TextureNodeGraphPanel: React.FC = () => {
       size,
       includeThumbs: true,
     };
-    w.postMessage(req);
+    try {
+      w.postMessage(req);
+    } catch {
+      previewBusyRef.current = false;
+      workerFailedRef.current = true;
+      runFallbackPreview(g, size);
+    }
   };
 
-  // Initialize dedicated Web Worker once on mount
+  // Initialize dedicated Web Worker cleanly (100% React 18 StrictMode-safe!)
   useEffect(() => {
-    const worker = new Worker(
-      new URL('../../utils/textureGraphWorker.ts', import.meta.url),
-      { type: 'module' }
-    );
-    workerRef.current = worker;
+    previewBusyRef.current = false;
+    queuedPreviewRef.current = null;
+    workerFailedRef.current = false;
 
-    worker.onmessage = (ev: MessageEvent<GraphWorkerMessage>) => {
-      const msg = ev.data;
-      if (msg.type === 'progress') {
-        setBakeProgress({ percent: msg.percent, label: msg.label });
-        return;
-      }
-      if (msg.type === 'result') {
-        if (msg.kind === 'preview') {
-          setPreviewData(msg.result);
-          previewBusyRef.current = false;
-          // If slider moved while worker was busy, immediately process ONLY the latest state
-          if (queuedPreviewRef.current) {
-            const next = queuedPreviewRef.current;
-            queuedPreviewRef.current = null;
-            dispatchPreviewJob(next.graph, next.size);
-          }
-        } else if (msg.kind === 'bake') {
-          if (bakeResolverRef.current && bakeResolverRef.current.jobId === msg.jobId) {
-            bakeResolverRef.current.resolve(msg.result);
-            bakeResolverRef.current = null;
+    let worker: Worker | null = null;
+    try {
+      worker = new Worker(
+        new URL('../../utils/textureGraphWorker.ts', import.meta.url),
+        { type: 'module' }
+      );
+      workerRef.current = worker;
+
+      worker.onmessage = (ev: MessageEvent<GraphWorkerMessage>) => {
+        const msg = ev.data;
+        if (msg.type === 'progress') {
+          setBakeProgress({ percent: msg.percent, label: msg.label });
+          return;
+        }
+        if (msg.type === 'result') {
+          if (msg.kind === 'preview') {
+            setPreviewData(msg.result);
+            previewBusyRef.current = false;
+            if (queuedPreviewRef.current) {
+              const next = queuedPreviewRef.current;
+              queuedPreviewRef.current = null;
+              dispatchPreviewJob(next.graph, next.size);
+            }
+          } else if (msg.kind === 'bake') {
+            if (bakeResolverRef.current && bakeResolverRef.current.jobId === msg.jobId) {
+              bakeResolverRef.current.resolve(msg.result);
+              bakeResolverRef.current = null;
+            }
           }
         }
-      }
-    };
+      };
 
-    worker.onerror = (err) => {
-      previewBusyRef.current = false;
-      if (bakeResolverRef.current) {
-        bakeResolverRef.current.reject(new Error(err.message || 'Worker evaluation failed'));
-        bakeResolverRef.current = null;
-      }
-    };
+      worker.onerror = () => {
+        previewBusyRef.current = false;
+        workerFailedRef.current = true;
+        runFallbackPreview(graphRef.current, 128);
+        if (bakeResolverRef.current) {
+          bakeResolverRef.current.reject(new Error('Worker fallback triggered'));
+          bakeResolverRef.current = null;
+        }
+      };
+    } catch {
+      workerFailedRef.current = true;
+      workerRef.current = null;
+    }
 
-    // Kick off initial fast preview + crisp refinement
+    // Kick off initial fast preview + crisp 256px refinement
     dispatchPreviewJob(graphRef.current, 112);
     refineTimerRef.current = window.setTimeout(() => {
       dispatchPreviewJob(graphRef.current, 256);
-    }, 120);
+    }, 100);
 
     return () => {
-      if (refineTimerRef.current !== null) window.clearTimeout(refineTimerRef.current);
-      worker.terminate();
+      if (refineTimerRef.current !== null) {
+        window.clearTimeout(refineTimerRef.current);
+        refineTimerRef.current = null;
+      }
+      previewBusyRef.current = false;
+      queuedPreviewRef.current = null;
+      if (worker) worker.terminate();
       workerRef.current = null;
     };
   }, []);
 
   // Re-evaluate ONLY when topology or node params change (fast 112px live + crisp 256px settle!)
   useEffect(() => {
-    if (!workerRef.current) return;
     if (refineTimerRef.current !== null) {
       window.clearTimeout(refineTimerRef.current);
       refineTimerRef.current = null;
@@ -216,7 +252,7 @@ export const TextureNodeGraphPanel: React.FC = () => {
     dispatchPreviewJob(snapshot, 112);
     refineTimerRef.current = window.setTimeout(() => {
       dispatchPreviewJob(graphRef.current, 256);
-    }, 150);
+    }, 140);
   }, [contentSignature]);
 
   const selectedNode = graph.nodes.find((n) => n.id === selectedNodeId) ?? graph.nodes[0] ?? null;
@@ -331,24 +367,30 @@ export const TextureNodeGraphPanel: React.FC = () => {
   };
 
   const bakeAtResolution = async (mode: 'update' | 'new' | 'apply') => {
-    if (bakingRes || !workerRef.current) return;
+    if (bakingRes) return;
     setBakingRes(true);
     setBakeProgress({ percent: 4, label: `Starting ${exportRes}×${exportRes} bake...` });
-    setStatusMessage(`Evaluating procedural PBR graph at ${exportRes}×${exportRes} in background worker...`);
+    setStatusMessage(`Evaluating procedural PBR graph at ${exportRes}×${exportRes}...`);
 
     try {
-      const raw = await new Promise<RawChannelBuffers>((resolve, reject) => {
-        const jid = ++jobIdRef.current;
-        bakeResolverRef.current = { jobId: jid, resolve, reject };
-        const req: GraphWorkerRequest = {
-          jobId: jid,
-          kind: 'bake',
-          graph: graphRef.current,
-          size: exportRes,
-          includeThumbs: false,
-        };
-        workerRef.current!.postMessage(req);
-      });
+      let raw: RawChannelBuffers;
+      if (workerRef.current && !workerFailedRef.current) {
+        raw = await new Promise<RawChannelBuffers>((resolve, reject) => {
+          const jid = ++jobIdRef.current;
+          bakeResolverRef.current = { jobId: jid, resolve, reject };
+          const req: GraphWorkerRequest = {
+            jobId: jid,
+            kind: 'bake',
+            graph: graphRef.current,
+            size: exportRes,
+            includeThumbs: false,
+          };
+          workerRef.current!.postMessage(req);
+        });
+      } else {
+        await new Promise((r) => setTimeout(r, 20));
+        raw = evaluateTextureGraphRaw(graphRef.current, exportRes, false);
+      }
 
       setBakeProgress({ percent: 96, label: 'Encoding PNG channels...' });
       await new Promise((r) => setTimeout(r, 15));
