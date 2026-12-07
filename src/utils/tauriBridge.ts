@@ -220,3 +220,38 @@ export function joinPath(dir: string, filename: string): string {
   const sep = cleanDir.includes('\\') ? '\\' : '/';
   return `${cleanDir}${sep}${filename}`;
 }
+
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseUrl: string;
+  notes: string;
+}
+
+function compareSemver(a: string, b: string): number {
+  const pa = a.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pa[i] ?? 0) - (pb[i] ?? 0);
+  }
+  return 0;
+}
+
+export async function checkForUpdates(currentVersion = '1.0.0'): Promise<UpdateCheckResult> {
+  const endpoint = 'https://api.github.com/repos/LuminaEngineOrg/LuBench/releases/latest';
+  const res = await fetch(endpoint, { headers: { Accept: 'application/vnd.github+json' } });
+  if (!res.ok) {
+    throw new Error(`No published release found yet (HTTP ${res.status})`);
+  }
+  const data = (await res.json()) as { tag_name?: string; html_url?: string; body?: string };
+  const latestVersion = (data.tag_name ?? currentVersion).replace(/^v/i, '');
+  return {
+    currentVersion,
+    latestVersion,
+    updateAvailable: compareSemver(latestVersion, currentVersion) > 0,
+    releaseUrl: data.html_url ?? 'https://github.com/LuminaEngineOrg/LuBench/releases',
+    notes: data.body ?? '',
+  };
+}

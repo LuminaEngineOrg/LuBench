@@ -68,11 +68,13 @@ import {
 } from '../../utils/tauriBridge';
 import { EnvironmentManager } from '../../utils/environmentManager';
 import { ResizableLayout } from '../../components/ResizableLayout';
+import { translate } from '../../utils/i18n';
 
 type AssetSubTab = 'prefab' | 'lod' | 'livelink' | 'workspace';
 
 export const AssetHubWorkspace: React.FC = () => {
   const {
+    language,
     projectName,
     objects,
     textures,
@@ -119,6 +121,7 @@ export const AssetHubWorkspace: React.FC = () => {
     setStatusMessage,
   } = useStudioStore();
 
+  const t = (key: Parameters<typeof translate>[1]) => translate(language, key);
   const [subTab, setSubTab] = useState<AssetSubTab>('prefab');
   const [previewLod, setPreviewLod] = useState<0 | 1 | 2>(0);
   const [previewWireframe, setPreviewWireframe] = useState(false);
@@ -1013,13 +1016,13 @@ export const AssetHubWorkspace: React.FC = () => {
             className={`subtab-btn ${subTab === 'prefab' ? 'active' : ''}`}
             onClick={() => setSubTab('prefab')}
           >
-            <Package size={13} /> Prefab & Physics (.luprefab)
+            <Package size={13} /> {t('prefabAndPhysics')}
           </button>
           <button
             className={`subtab-btn ${subTab === 'lod' ? 'active' : ''}`}
             onClick={() => setSubTab('lod')}
           >
-            <Gauge size={13} /> LOD & Optimizer
+            <Gauge size={13} /> {t('lodAndOptimizer')}
             {report.warnings.some((w) => w.severity === 'error' || w.severity === 'warning') && (
               <span
                 style={{
@@ -1039,14 +1042,14 @@ export const AssetHubWorkspace: React.FC = () => {
             className={`subtab-btn ${subTab === 'livelink' ? 'active' : ''}`}
             onClick={() => setSubTab('livelink')}
           >
-            <Radio size={13} /> Live Link (LuminaEngine)
+            <Radio size={13} /> {t('liveLinkTab')}
             <span className={`status-dot ${liveLinkRunning ? 'on' : 'off'}`} />
           </button>
           <button
             className={`subtab-btn ${subTab === 'workspace' ? 'active' : ''}`}
             onClick={() => setSubTab('workspace')}
           >
-            <Archive size={13} /> .lubench Workspace & Code
+            <Archive size={13} /> {t('workspaceAndCode')}
           </button>
         </div>
 

@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { useStudioStore, type CustomPrimitiveAsset } from '../store/useStudioStore';
 import {
+  checkForUpdates,
   getMcpStatus,
   isTauriRuntime,
   listFilesInDir,
@@ -25,9 +26,15 @@ import {
   readTextFromDisk,
   startMcpServer,
   stopMcpServer,
+  type UpdateCheckResult,
 } from '../utils/tauriBridge';
 import { BUILTIN_LIBRARY_MODELS } from '../utils/builtinCarLibrary';
 import { saveTextFile } from '../utils/exporters';
+import {
+  LANGUAGE_OPTIONS,
+  translate,
+  type StudioLanguage,
+} from '../utils/i18n';
 
 type SettingsSection = 'general' | 'mcp' | 'primitives';
 
@@ -37,6 +44,8 @@ export const SettingsModal: React.FC = () => {
     setSettingsOpen,
     theme,
     setTheme,
+    language,
+    setLanguage,
     projectName,
     saveDirectory,
     setSaveDirectory,
@@ -67,6 +76,9 @@ export const SettingsModal: React.FC = () => {
   const [primName, setPrimName] = useState('');
   const [mcpError, setMcpError] = useState<string | null>(null);
   const [copiedConfig, setCopiedConfig] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateMsg, setUpdateMsg] = useState<string | null>(null);
 
   const primFileRef = useRef<HTMLInputElement | null>(null);
   const projectFileRef = useRef<HTMLInputElement | null>(null);
@@ -84,6 +96,7 @@ export const SettingsModal: React.FC = () => {
   if (!settingsOpen) return null;
 
   const selectedObj = objects.find((o) => o.id === selectedObjectId) ?? null;
+  const t = (key: Parameters<typeof translate>[1]) => translate(language, key);
 
   const handleBrowseFolder = async () => {
     try {
@@ -253,7 +266,7 @@ export const SettingsModal: React.FC = () => {
       <div className="modal-window" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
-            <Settings size={16} /> LuBench Settings & Workspace
+            <Settings size={16} /> {t('settingsTitle')}
           </div>
           <button className="btn icon-only" onClick={() => setSettingsOpen(false)} title="Close">
             <X size={15} />
@@ -267,14 +280,14 @@ export const SettingsModal: React.FC = () => {
               style={{ justifyContent: 'flex-start' }}
               onClick={() => setSection('general')}
             >
-              <FolderOpen size={14} /> General & Save
+              <FolderOpen size={14} /> {t('settingsGeneral')}
             </button>
             <button
               className={`btn ${section === 'mcp' ? 'primary' : ''}`}
               style={{ justifyContent: 'flex-start' }}
               onClick={() => setSection('mcp')}
             >
-              <Server size={14} /> MCP Server
+              <Server size={14} /> {t('settingsMcp')}
               <span className={`status-dot ${mcpRunning ? 'on' : 'off'}`} style={{ marginLeft: 'auto' }} />
             </button>
             <button
@@ -282,7 +295,7 @@ export const SettingsModal: React.FC = () => {
               style={{ justifyContent: 'flex-start' }}
               onClick={() => setSection('primitives')}
             >
-              <Box size={14} /> Primitives ({customPrimitives.length})
+              <Box size={14} /> {t('settingsPrimitives')} ({customPrimitives.length})
             </button>
           </aside>
 
@@ -291,10 +304,10 @@ export const SettingsModal: React.FC = () => {
               <>
                 <div className="card">
                   <div className="section-title" style={{ margin: 0 }}>
-                    Save & Export Folder
+                    {t('saveFolderTitle')}
                   </div>
                   <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                    Choose a folder on disk where exports (`.glb`, `.obj`, `.luasset.json`, `.luprim.json`, projects) are written directly in Tauri desktop mode.
+                    {t('saveFolderDesc')}
                   </div>
                   <div style={{ display: 'flex', gap: 6 }}>
                     <input
@@ -304,11 +317,11 @@ export const SettingsModal: React.FC = () => {
                       onChange={(e) => setSaveDirectory(e.target.value)}
                     />
                     <button className="btn primary" style={{ flexShrink: 0 }} onClick={handleBrowseFolder}>
-                      <FolderOpen size={13} /> Browse
+                      <FolderOpen size={13} /> {t('browse')}
                     </button>
                   </div>
                   <div className="field-row">
-                    <label>Write directly to Save Folder (skip download prompt)</label>
+                    <label>{t('directSaveLabel')}</label>
                     <input
                       type="checkbox"
                       checked={directSaveToFolder}
@@ -319,14 +332,14 @@ export const SettingsModal: React.FC = () => {
 
                 <div className="card">
                   <div className="section-title" style={{ margin: 0 }}>
-                    Project Workspace (`.lubench.json`)
+                    {t('projectWorkspaceTitle')}
                   </div>
                   <div style={{ display: 'flex', gap: 8 }}>
                     <button className="btn primary" onClick={handleSaveProject}>
-                      <Save size={13} /> Save Full Project
+                      <Save size={13} /> {t('saveFullProject')}
                     </button>
                     <button className="btn" onClick={() => projectFileRef.current?.click()}>
-                      <Upload size={13} /> Load Project
+                      <Upload size={13} /> {t('loadProject')}
                     </button>
                     <input
                       ref={projectFileRef}
@@ -343,21 +356,92 @@ export const SettingsModal: React.FC = () => {
 
                 <div className="card">
                   <div className="section-title" style={{ margin: 0 }}>
-                    Editor Preferences
+                    {t('editorPreferencesTitle')}
                   </div>
                   <div className="field-row">
-                    <label>UI Theme</label>
+                    <label>{t('languageLabel')}</label>
                     <select
-                      style={{ width: 140 }}
-                      value={theme}
-                      onChange={(e) => setTheme(e.target.value as 'dark' | 'light')}
+                      style={{ width: 155 }}
+                      value={language}
+                      onChange={(e) => setLanguage(e.target.value as StudioLanguage)}
                     >
-                      <option value="dark">Dark Studio</option>
-                      <option value="light">Light Studio</option>
+                      {LANGUAGE_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
                     </select>
                   </div>
                   <div className="field-row">
-                    <label>X-Ray Mode (show/pick back vertices & edges)</label>
+                    <label>{t('uiThemeLabel')}</label>
+                    <select
+                      style={{ width: 155 }}
+                      value={theme}
+                      onChange={(e) => setTheme(e.target.value as 'dark' | 'light')}
+                    >
+                      <option value="dark">{t('darkStudio')}</option>
+                      <option value="light">{t('lightStudio')}</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="card">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <div>
+                      <div className="section-title" style={{ margin: 0 }}>
+                        LuBench v1.0.3 — {t('updaterTitle')}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 3 }}>
+                        {t('updaterChannel')}
+                      </div>
+                    </div>
+                    <button
+                      className="btn sm primary"
+                      disabled={checkingUpdate}
+                      onClick={async () => {
+                        setCheckingUpdate(true);
+                        setUpdateMsg(null);
+                        try {
+                          const info = await checkForUpdates('1.0.3');
+                          setUpdateInfo(info);
+                          setUpdateMsg(
+                            info.updateAvailable
+                              ? `New version v${info.latestVersion} available!`
+                              : `You are running the latest version (v${info.currentVersion}).`
+                          );
+                        } catch (err) {
+                          setUpdateMsg(err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setCheckingUpdate(false);
+                        }
+                      }}
+                    >
+                      <Download size={12} /> {checkingUpdate ? t('checkingUpdates') : t('checkUpdates')}
+                    </button>
+                  </div>
+                  {updateMsg && (
+                    <div style={{ fontSize: 11.5, color: updateInfo?.updateAvailable ? 'var(--accent-green)' : 'var(--text-muted)' }}>
+                      {updateMsg}
+                      {updateInfo?.updateAvailable && (
+                        <a
+                          href={updateInfo.releaseUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          style={{ marginLeft: 8, color: 'var(--accent-active-text)' }}
+                        >
+                          Open Release →
+                        </a>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="card">
+                  <div className="section-title" style={{ margin: 0 }}>
+                    {t('viewportNavTitle')}
+                  </div>
+                  <div className="field-row">
+                    <label>{t('xrayModeLabel')}</label>
                     <input type="checkbox" checked={xrayMode} onChange={toggleXrayMode} />
                   </div>
                   <div className="field-row">

@@ -1513,3 +1513,121 @@ input[type='checkbox'] {
   display: flex;
   gap: 4px;
 }
+
+
+/* =========================================================
+   Stage 5 — Skeletal Animation Keyframe Timeline
+   ========================================================= */
+
+.anim-timeline {
+  height: 196px;
+  flex-shrink: 0;
+  border-top: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.anim-timeline-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border);
+}
+
+.anim-track-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  height: 28px;
+  border-bottom: 1px solid var(--border);
+}
+
+.anim-track-label {
+  width: 96px;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.anim-track-lane {
+  flex: 1;
+  height: 18px;
+  position: relative;
+  background: var(--bg-root);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.anim-playhead-line {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  background: var(--accent-danger);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.anim-key-diamond {
+  position: absolute;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.8);
+  border-radius: 2px;
+  transform: translate(-50%, -50%) rotate(45deg);
+  cursor: pointer;
+  z-index: 4;
+  transition: transform 0.12s ease;
+}
+
+.anim-key-diamond:hover {
+  transform: translate(-50%, -50%) rotate(45deg) scale(1.3);
+}
+
+
+/* =========================================================
+   v1.0.1 — Hierarchical Outliner Tree
+   ========================================================= */
+
+.outliner-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 310px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.tree-row {
+  padding-top: 4px;
+  padding-bottom: 4px;
+  padding-right: 5px;
+  font-size: 12px;
+}
+
+.tree-chevron {
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.tree-chevron:hover {
+  color: var(--text-main);
+  background: var(--bg-hover);
+}

@@ -1,10 +1,13 @@
 import React, { useEffect, useRef } from 'react';
 import {
   Box,
+  Boxes,
+  Film,
   Home,
   Image as ImageIcon,
   Moon,
   Package,
+  Puzzle,
   Radio,
   Redo2,
   Save,
@@ -25,6 +28,9 @@ import {
 import { ModelerWorkspace } from './modules/modeler/ModelerWorkspace';
 import { TextureWorkspace } from './modules/textures/TextureWorkspace';
 import { ShaderWorkspace } from './modules/shaders/ShaderWorkspace';
+import { AnimationWorkspace } from './modules/animation/AnimationWorkspace';
+import { VoxelWorkspace } from './modules/voxel/VoxelWorkspace';
+import { PluginsWorkspace } from './modules/plugins/PluginsWorkspace';
 import { AssetHubWorkspace } from './modules/assets/AssetHubWorkspace';
 import { SettingsModal } from './components/SettingsModal';
 import { MainMenu } from './components/MainMenu';
@@ -44,12 +50,16 @@ import {
   buildLuminaPrefabManifest,
   saveTextFile,
 } from './utils/exporters';
+import { translate, type TranslationKey } from './utils/i18n';
 
-const TABS: { id: StudioTab; label: string; icon: React.ReactNode }[] = [
-  { id: 'modeler', label: '3D Modeler', icon: <Box size={14} /> },
-  { id: 'textures', label: 'Textures', icon: <ImageIcon size={14} /> },
-  { id: 'shaders', label: 'Shaders', icon: <Sparkles size={14} /> },
-  { id: 'assets', label: 'Assets & Export', icon: <Package size={14} /> },
+const TABS: { id: StudioTab; labelKey: TranslationKey; icon: React.ReactNode }[] = [
+  { id: 'modeler', labelKey: 'tabModeler', icon: <Box size={14} /> },
+  { id: 'textures', labelKey: 'tabTextures', icon: <ImageIcon size={14} /> },
+  { id: 'shaders', labelKey: 'tabShaders', icon: <Sparkles size={14} /> },
+  { id: 'animation', labelKey: 'tabAnimation', icon: <Film size={14} /> },
+  { id: 'voxel', labelKey: 'tabVoxel', icon: <Boxes size={14} /> },
+  { id: 'plugins', labelKey: 'tabPlugins', icon: <Puzzle size={14} /> },
+  { id: 'assets', labelKey: 'tabAssets', icon: <Package size={14} /> },
 ];
 
 export const App: React.FC = () => {
@@ -58,6 +68,7 @@ export const App: React.FC = () => {
     setShowMainMenu,
     activeTab,
     theme,
+    language,
     setActiveTab,
     toggleTheme,
     projectName,
@@ -466,6 +477,8 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onSaveKey);
   }, [workspaceFolder, saveDirectory, directSaveToFolder]);
 
+  const t = (key: TranslationKey) => translate(language, key);
+
   if (showMainMenu) {
     return (
       <>
@@ -484,7 +497,7 @@ export const App: React.FC = () => {
             onClick={() => setShowMainMenu(true)}
             title="Return to Main Menu"
           >
-            <Home size={13} /> Menu
+            <Home size={13} /> {t('menu')}
           </button>
           <div className="brand-badge">LB</div>
           <input
@@ -493,8 +506,8 @@ export const App: React.FC = () => {
             onChange={(e) => setProjectName(e.target.value)}
             title="Project / Asset Name"
           />
-          <button className="btn sm" onClick={handleQuickSave} title="Save Project">
-            <Save size={13} /> Save
+          <button className="btn sm" onClick={handleQuickSave} title={t('save')}>
+            <Save size={13} /> {t('save')}
           </button>
         </div>
 
@@ -506,7 +519,7 @@ export const App: React.FC = () => {
               onClick={() => setActiveTab(tab.id)}
             >
               {tab.icon}
-              {tab.label}
+              {t(tab.labelKey)}
             </button>
           ))}
         </nav>
@@ -560,7 +573,7 @@ export const App: React.FC = () => {
             <Settings size={13} />
             {mcpRunning && <span className="status-dot on" />}
           </button>
-          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>v0.5.0</span>
+          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>v1.0.3</span>
         </div>
       </header>
 
@@ -568,13 +581,16 @@ export const App: React.FC = () => {
         {activeTab === 'modeler' && <ModelerWorkspace />}
         {activeTab === 'textures' && <TextureWorkspace />}
         {activeTab === 'shaders' && <ShaderWorkspace />}
+        {activeTab === 'animation' && <AnimationWorkspace />}
+        {activeTab === 'voxel' && <VoxelWorkspace />}
+        {activeTab === 'plugins' && <PluginsWorkspace />}
         {activeTab === 'assets' && <AssetHubWorkspace />}
       </main>
 
       <footer className="statusbar">
         <span>{statusMessage}</span>
         <span>
-          Objects: {objects.length} • Fly: [RMB+WASD] • Isolate: [/] • Join: [Ctrl+J] • X-Ray: [Alt+Z] • Box: [B]
+          {t('statusObjects')}: {objects.length} • {t('statusFly')}: [RMB+WASD] • {t('statusIsolate')}: [/] • {t('statusJoin')}: [Ctrl+J] • {t('statusXray')}: [Alt+Z] • {t('statusBox')}: [B]
         </span>
       </footer>
 

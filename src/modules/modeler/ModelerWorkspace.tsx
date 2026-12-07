@@ -13,6 +13,8 @@ import {
   BoxSelect,
   Camera,
   Car,
+  ChevronDown,
+  ChevronRight,
   Combine,
   Compass,
   Copy,
@@ -33,6 +35,7 @@ import {
   Paintbrush,
   Pentagon,
   Play,
+  Plus,
   Redo2,
   RotateCcw,
   RotateCw,
@@ -93,7 +96,8 @@ import { ResizableLayout } from '../../components/ResizableLayout';
 import { MaterialAssetBrowser } from '../../components/MaterialAssetBrowser';
 import { ModifierStackPanel } from './ModifierStackPanel';
 import { JointRigPanel } from './JointRigPanel';
-import { evaluateRigTransforms } from '../../utils/rigEvaluator';
+import { collectDescendantIds, evaluateRigTransforms } from '../../utils/rigEvaluator';
+import { translate } from '../../utils/i18n';
 import {
   EnvironmentManager,
   HDRI_PRESETS,
@@ -322,11 +326,13 @@ function pointToSegmentDist2D(
 export const ModelerWorkspace: React.FC = () => {
   const {
     theme,
+    language,
     objects,
     undoStack,
     redoStack,
     selectedObjectId,
     selectedObjectIds,
+    collapsedObjectIds,
     isolatedObjectId,
     xrayMode,
     customPrimitives,
@@ -422,6 +428,11 @@ export const ModelerWorkspace: React.FC = () => {
     undo,
     redo,
     selectObject,
+    toggleObjectCollapsed,
+    expandAllObjects,
+    collapseAllObjects,
+    toggleObjectVisibility,
+    reparentObject,
     addObject,
     importMeshes,
     duplicateObject,
@@ -470,6 +481,7 @@ export const ModelerWorkspace: React.FC = () => {
   bloomEnabledRef.current = bloomEnabled;
   const orbitRef = useRef<OrbitControls | null>(null);
   const meshMapRef = useRef<Map<string, THREE.Mesh>>(new Map());
+  const meshSigRef = useRef<Map<string, string>>(new Map());
   const textureCacheRef = useRef<Map<string, THREE.Texture>>(new Map());
   const transformControlsRef = useRef<TransformControls | null>(null);
   const gridRef = useRef<THREE.GridHelper | null>(null);
@@ -517,6 +529,7 @@ export const ModelerWorkspace: React.FC = () => {
   } | null>(null);
 
   const selectedObj = objects.find((o) => o.id === selectedObjectId) ?? null;
+  const t = (key: Parameters<typeof translate>[1]) => translate(language, key);
 
   const getBaseEditableMesh = (obj: SceneObject): EditableMeshData =>
     obj.customMesh ?? createEditableMeshFromPrimitive(obj.primitive, obj.segments);
@@ -1756,6 +1769,16 @@ export const ModelerWorkspace: React.FC = () => {
       const target = ev.target as HTMLElement | null;
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
 
+      // Prevent Space / Enter from accidentally re-clicking focused toolbar/library buttons (prevents clone storms!)
+      if (
+        (ev.code === 'Space' || ev.code === 'Enter') &&
+        document.activeElement instanceof HTMLButtonElement
+      ) {
+        ev.preventDefault();
+        document.activeElement.blur();
+        return;
+      }
+
       fly.keys.add(ev.code);
 
       if ((ev.ctrlKey || ev.metaKey) && ev.code === 'KeyZ') {
@@ -1924,6 +1947,7 @@ export const ModelerWorkspace: React.FC = () => {
         (m.material as THREE.Material).dispose();
       });
       meshMapRef.current.clear();
+      meshSigRef.current.clear();
       textureCacheRef.current.forEach((t) => t.dispose());
       textureCacheRef.current.clear();
       if (renderer.domElement.parentElement === container) {
@@ -2135,7 +2159,7 @@ export const ModelerWorkspace: React.FC = () => {
     }
   }, [objects, showColliders, isolatedObjectId]);
 
-  // --- Sync Scene Meshes (evaluating Modifier Stack when in Object/Paint Mode, base mesh in Edit Mode) ---
+  // --- Sync Scene Meshes (only rebuilds geometry/material when changed; never flickers on TestRig slider moves!) ---
   useEffect(() => {
     const scene = sceneRef.current;
     const tControls = transformControlsRef.current;
@@ -2149,30 +2173,64 @@ export const ModelerWorkspace: React.FC = () => {
         mesh.geometry.dispose();
         (mesh.material as THREE.Material).dispose();
         meshMapRef.current.delete(id);
+        meshSigRef.current.delete(id);
       }
     }
+
+    // Subtree-aware isolation: isolating a parent shows the parent AND all its children!
+    const isolatedVisibleSet = isolatedObjectId
+      ? new Set<string>([isolatedObjectId, ...collectDescendantIds(objects, isolatedObjectId)])
+      : null;
+
+    // Evaluate live rig transforms so freshly updated meshes start at exact rigged pose
+    const rigNow = evaluateRigTransforms(objects, 0, false);
+    const tmpP = new THREE.Vector3();
+    const tmpQ = new THREE.Quaternion();
+    const tmpS = new THREE.Vector3();
 
     for (const obj of objects) {
       let mesh = meshMapRef.current.get(obj.id);
       // In Edit Mode on the selected object, edit its base cage directly; otherwise evaluate modifier stack!
       const useModifiers = !(editorMode === 'edit' && obj.id === selectedObjectId);
-      const nextGeo = useModifiers
-        ? buildGeometryForObject(obj, objects)
-        : buildGeometryForObject({ ...obj, modifiers: [] }, objects);
-      const nextMat = createMaterialForObject(obj, textures, shaders, textureCacheRef.current);
+      const texObj = obj.material.textureId
+        ? textures.find((t) => t.id === obj.material.textureId)
+        : null;
+      const shdObj = obj.material.shaderId
+        ? shaders.find((s) => s.id === obj.material.shaderId)
+        : null;
 
-      if (!mesh) {
-        mesh = new THREE.Mesh(nextGeo, nextMat);
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
-        mesh.userData.studioId = obj.id;
-        scene.add(mesh);
-        meshMapRef.current.set(obj.id, mesh);
-      } else {
-        mesh.geometry.dispose();
-        mesh.geometry = nextGeo;
-        (mesh.material as THREE.Material).dispose();
-        mesh.material = nextMat;
+      // Content signature excludes joint values so moving TestRig sliders NEVER rebuilds 43 meshes!
+      const sig = [
+        obj.primitive,
+        obj.segments,
+        useModifiers ? 'm1' : 'm0',
+        obj.customMesh ? `${obj.customMesh.positions.length}:${obj.customMesh.positions[0] ?? 0}:${obj.customMesh.positions[obj.customMesh.positions.length - 1] ?? 0}` : 'prim',
+        JSON.stringify(obj.modifiers),
+        JSON.stringify(obj.material),
+        texObj ? `${texObj.id}:${texObj.albedoDataUrl.length}:${texObj.normalDataUrl.length}` : '',
+        shdObj ? `${shdObj.id}:${shdObj.vertexShader.length}:${shdObj.fragmentShader.length}:${JSON.stringify(shdObj.uniforms)}` : '',
+      ].join('|');
+
+      if (!mesh || meshSigRef.current.get(obj.id) !== sig) {
+        const nextGeo = useModifiers
+          ? buildGeometryForObject(obj, objects)
+          : buildGeometryForObject({ ...obj, modifiers: [] }, objects);
+        const nextMat = createMaterialForObject(obj, textures, shaders, textureCacheRef.current);
+
+        if (!mesh) {
+          mesh = new THREE.Mesh(nextGeo, nextMat);
+          mesh.castShadow = true;
+          mesh.receiveShadow = true;
+          mesh.userData.studioId = obj.id;
+          scene.add(mesh);
+          meshMapRef.current.set(obj.id, mesh);
+        } else {
+          mesh.geometry.dispose();
+          mesh.geometry = nextGeo;
+          (mesh.material as THREE.Material).dispose();
+          mesh.material = nextMat;
+        }
+        meshSigRef.current.set(obj.id, sig);
       }
 
       if (
@@ -2184,15 +2242,35 @@ export const ModelerWorkspace: React.FC = () => {
         mesh.material.needsUpdate = true;
       }
 
-      mesh.visible = obj.visible && (!isolatedObjectId || isolatedObjectId === obj.id);
+      mesh.visible = obj.visible && (!isolatedVisibleSet || isolatedVisibleSet.has(obj.id));
       if (!tControls.dragging || tControls.object !== mesh) {
-        mesh.position.set(obj.position.x, obj.position.y, obj.position.z);
-        mesh.rotation.set(
-          THREE.MathUtils.degToRad(obj.rotation.x),
-          THREE.MathUtils.degToRad(obj.rotation.y),
-          THREE.MathUtils.degToRad(obj.rotation.z)
-        );
-        mesh.scale.set(obj.scale.x, obj.scale.y, obj.scale.z);
+        const m = rigNow.worldMatrices.get(obj.id);
+        if (m) {
+          m.decompose(tmpP, tmpQ, tmpS);
+          mesh.position.copy(tmpP);
+          mesh.quaternion.copy(tmpQ);
+          mesh.scale.copy(tmpS);
+        } else {
+          mesh.position.set(obj.position.x, obj.position.y, obj.position.z);
+          mesh.rotation.set(
+            THREE.MathUtils.degToRad(obj.rotation.x),
+            THREE.MathUtils.degToRad(obj.rotation.y),
+            THREE.MathUtils.degToRad(obj.rotation.z)
+          );
+          mesh.scale.set(obj.scale.x, obj.scale.y, obj.scale.z);
+        }
+      }
+    }
+
+    // Defensive sweep: remove any orphan studio meshes in THREE.Scene not tracked in meshMapRef
+    for (let i = scene.children.length - 1; i >= 0; i--) {
+      const child = scene.children[i];
+      if (child instanceof THREE.Mesh && typeof child.userData?.studioId === 'string') {
+        if (meshMapRef.current.get(child.userData.studioId) !== child) {
+          scene.remove(child);
+          child.geometry.dispose();
+          (child.material as THREE.Material).dispose();
+        }
       }
     }
   }, [objects, selectedObjectId, isolatedObjectId, textures, shaders, editorMode]);
@@ -2495,24 +2573,38 @@ export const ModelerWorkspace: React.FC = () => {
       <div className="divider" />
 
       <div>
-        <div className="section-title">Standard Library</div>
+        <div className="section-title">{t('standardLibrary')}</div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
           {BUILTIN_LIBRARY_MODELS.map((m) => (
-            <button
-              key={m.id}
-              className="btn sm"
-              style={{ justifyContent: 'space-between', width: '100%' }}
-              title={`${m.description} (${m.partsCount} parts, ${m.jointsCount} rigged joints)`}
-              onClick={() => spawnBuiltinModel(m.id, false)}
-            >
-              <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Car size={13} />
-                {m.name}
-              </span>
-              <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>
-                {m.partsCount}p · Rig
-              </span>
-            </button>
+            <div key={m.id} style={{ display: 'flex', gap: 4 }}>
+              <button
+                className="btn sm"
+                style={{ justifyContent: 'space-between', flex: 1 }}
+                title={`${m.description} — Click to spawn or focus existing instance`}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  spawnBuiltinModel(m.id, false, false);
+                }}
+              >
+                <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <Car size={13} />
+                  {m.name}
+                </span>
+                <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+                  {m.partsCount}p · Rig
+                </span>
+              </button>
+              <button
+                className="btn sm"
+                title={`Add an additional offset copy of ${m.name}`}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  spawnBuiltinModel(m.id, false, true);
+                }}
+              >
+                <Plus size={12} />
+              </button>
+            </div>
           ))}
         </div>
       </div>
@@ -2544,104 +2636,220 @@ export const ModelerWorkspace: React.FC = () => {
       <div className="divider" />
 
       <div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+        <div
+          style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}
+          onDragOver={(e) => {
+            if (e.dataTransfer.types.includes('application/x-lubench-object-id')) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'move';
+            }
+          }}
+          onDrop={(e) => {
+            const draggedId = e.dataTransfer.getData('application/x-lubench-object-id');
+            if (draggedId) {
+              e.preventDefault();
+              reparentObject(draggedId, null);
+            }
+          }}
+        >
           <div className="section-title" style={{ margin: 0 }}>
-            Objects ({objects.length})
+            {t('hierarchy')} ({objects.length})
           </div>
-          {selectedObjectIds.length > 1 && (
-            <span className="badge-pill">{selectedObjectIds.length} sel</span>
-          )}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            {selectedObjectIds.length > 1 && (
+              <span className="badge-pill">{selectedObjectIds.length} sel</span>
+            )}
+            <button
+              className="btn sm"
+              style={{ padding: '1px 5px', fontSize: 10 }}
+              onClick={expandAllObjects}
+              title="Expand all hierarchy trees"
+            >
+              +
+            </button>
+            <button
+              className="btn sm"
+              style={{ padding: '1px 5px', fontSize: 10 }}
+              onClick={collapseAllObjects}
+              title="Collapse all hierarchy trees"
+            >
+              −
+            </button>
+          </div>
         </div>
         <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginBottom: 6 }}>
-          Ctrl+Click to multi-select for Join / Weld.
+          Drag rows to parent/unparent • Ctrl+Click for Join/Weld.
         </div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-          {objects.map((obj) => {
-            const isSelected = selectedObjectIds.includes(obj.id);
-            const isIsolated = isolatedObjectId === obj.id;
-            return (
-              <div
-                key={obj.id}
-                className={`list-item ${isSelected ? 'selected' : ''}`}
-                onClick={(e) => selectObject(obj.id, e.ctrlKey || e.metaKey)}
-                onDragOver={(e) => {
-                  if (e.dataTransfer.types.includes(MATERIAL_DRAG_MIME)) {
-                    e.preventDefault();
-                    e.dataTransfer.dropEffect = 'copy';
-                  }
-                }}
-                onDrop={(e) => {
-                  const raw = e.dataTransfer.getData(MATERIAL_DRAG_MIME);
-                  if (!raw) return;
-                  e.preventDefault();
-                  e.stopPropagation();
-                  try {
-                    const item = JSON.parse(raw) as MaterialLibraryItem;
-                    applyLibraryItemToObject(item, obj.id);
-                  } catch {
-                    // ignore malformed drop
-                  }
-                }}
-              >
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {isIsolated && <strong style={{ marginRight: 4 }}>[ISO]</strong>}
-                  {obj.name}
-                  {obj.joint && obj.joint.type !== 'none' && (
-                    <span style={{ color: 'var(--accent-green)', fontSize: 10, marginLeft: 5 }}>
-                      [{obj.joint.type === 'weld' ? 'W' : obj.joint.type === 'wheel' ? 'Wh' : obj.joint.type.slice(0, 1).toUpperCase()}]
-                    </span>
-                  )}
-                  {obj.modifiers.length > 0 && (
-                    <span style={{ color: 'var(--text-muted)', fontSize: 10, marginLeft: 5 }}>
-                      [{obj.modifiers.length}m]
-                    </span>
-                  )}
-                </span>
-                <div style={{ display: 'flex', gap: 3 }}>
-                  <button
-                    className={`btn icon-only ${isIsolated ? 'primary' : ''}`}
-                    title="Isolate Object (/)"
-                    onClick={(e) => {
+        <div className="outliner-tree">
+          {(() => {
+            const objById = new Map(objects.map((o) => [o.id, o]));
+            const childrenByParent = new Map<string, SceneObject[]>();
+            const roots: SceneObject[] = [];
+
+            for (const obj of objects) {
+              const pid =
+                obj.joint && obj.joint.type !== 'none' && obj.joint.parentId && obj.joint.parentId !== obj.id && objById.has(obj.joint.parentId)
+                  ? obj.joint.parentId
+                  : null;
+              if (pid) {
+                const list = childrenByParent.get(pid);
+                if (list) list.push(obj);
+                else childrenByParent.set(pid, [obj]);
+              } else {
+                roots.push(obj);
+              }
+            }
+
+            const rendered = new Set<string>();
+            const renderNode = (obj: SceneObject, depth: number): React.ReactNode => {
+              if (rendered.has(obj.id)) return null;
+              rendered.add(obj.id);
+              const children = childrenByParent.get(obj.id) ?? [];
+              const hasChildren = children.length > 0;
+              const isCollapsed = collapsedObjectIds.includes(obj.id);
+              const descCount = hasChildren ? collectDescendantIds(objects, obj.id).length : 0;
+              const isSelected = selectedObjectIds.includes(obj.id);
+              const isIsolated = isolatedObjectId === obj.id;
+
+              return (
+                <React.Fragment key={obj.id}>
+                  <div
+                    className={`list-item tree-row ${isSelected ? 'selected' : ''}`}
+                    style={{ paddingLeft: 6 + depth * 14 }}
+                    draggable
+                    onDragStart={(e) => {
+                      e.dataTransfer.setData('application/x-lubench-object-id', obj.id);
+                      e.dataTransfer.effectAllowed = 'move';
+                    }}
+                    onClick={(e) => selectObject(obj.id, e.ctrlKey || e.metaKey)}
+                    onDragOver={(e) => {
+                      if (
+                        e.dataTransfer.types.includes(MATERIAL_DRAG_MIME) ||
+                        e.dataTransfer.types.includes('application/x-lubench-object-id')
+                      ) {
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = e.dataTransfer.types.includes(MATERIAL_DRAG_MIME)
+                          ? 'copy'
+                          : 'move';
+                      }
+                    }}
+                    onDrop={(e) => {
+                      const draggedObjId = e.dataTransfer.getData('application/x-lubench-object-id');
+                      if (draggedObjId && draggedObjId !== obj.id) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        reparentObject(draggedObjId, obj.id);
+                        return;
+                      }
+                      const raw = e.dataTransfer.getData(MATERIAL_DRAG_MIME);
+                      if (!raw) return;
+                      e.preventDefault();
                       e.stopPropagation();
-                      toggleIsolateObject(obj.id);
+                      try {
+                        const item = JSON.parse(raw) as MaterialLibraryItem;
+                        applyLibraryItemToObject(item, obj.id);
+                      } catch {
+                        // ignore malformed drop
+                      }
                     }}
                   >
-                    <Focus size={12} />
-                  </button>
-                  <button
-                    className="btn icon-only"
-                    title="Toggle Visibility"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      updateObject(obj.id, { visible: !obj.visible });
-                    }}
-                  >
-                    {obj.visible ? <Eye size={12} /> : <EyeOff size={12} />}
-                  </button>
-                  <button
-                    className="btn icon-only"
-                    title="Duplicate"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      duplicateObject(obj.id);
-                    }}
-                  >
-                    <Copy size={12} />
-                  </button>
-                  <button
-                    className="btn icon-only danger"
-                    title="Delete"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      removeObject(obj.id);
-                    }}
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                </div>
-              </div>
-            );
-          })}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0, flex: 1 }}>
+                      {hasChildren ? (
+                        <button
+                          className="tree-chevron"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleObjectCollapsed(obj.id);
+                          }}
+                          title={isCollapsed ? `Expand (${descCount} children)` : 'Collapse'}
+                        >
+                          {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                        </button>
+                      ) : (
+                        <span style={{ width: 14, flexShrink: 0 }} />
+                      )}
+                      <span
+                        style={{
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          fontWeight: hasChildren ? 600 : 400,
+                        }}
+                        title={obj.name}
+                      >
+                        {isIsolated && <strong style={{ marginRight: 4 }}>[ISO]</strong>}
+                        {obj.name}
+                        {hasChildren && (
+                          <span style={{ color: 'var(--accent-active-text)', fontSize: 10, marginLeft: 5 }}>
+                            ({descCount})
+                          </span>
+                        )}
+                        {obj.joint && obj.joint.type !== 'none' && (
+                          <span style={{ color: 'var(--accent-green)', fontSize: 10, marginLeft: 4 }}>
+                            [{obj.joint.type === 'weld' ? 'W' : obj.joint.type === 'wheel' ? 'Wh' : obj.joint.type.slice(0, 1).toUpperCase()}]
+                          </span>
+                        )}
+                        {obj.modifiers.length > 0 && (
+                          <span style={{ color: 'var(--text-muted)', fontSize: 10, marginLeft: 4 }}>
+                            [{obj.modifiers.length}m]
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', gap: 2, flexShrink: 0 }}>
+                      <button
+                        className={`btn icon-only ${isIsolated ? 'primary' : ''}`}
+                        title={hasChildren ? 'Isolate Group (/)' : 'Isolate Object (/)'}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          e.currentTarget.blur();
+                          toggleIsolateObject(obj.id);
+                        }}
+                      >
+                        <Focus size={11} />
+                      </button>
+                      <button
+                        className="btn icon-only"
+                        title={hasChildren ? 'Toggle Group Visibility' : 'Toggle Visibility'}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          e.currentTarget.blur();
+                          toggleObjectVisibility(obj.id);
+                        }}
+                      >
+                        {obj.visible ? <Eye size={11} /> : <EyeOff size={11} />}
+                      </button>
+                      <button
+                        className="btn icon-only"
+                        title={hasChildren ? 'Duplicate Whole Group' : 'Duplicate'}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          e.currentTarget.blur();
+                          duplicateObject(obj.id);
+                        }}
+                      >
+                        <Copy size={11} />
+                      </button>
+                      <button
+                        className="btn icon-only danger"
+                        title={hasChildren ? 'Delete Group & Children' : 'Delete'}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          e.currentTarget.blur();
+                          removeObject(obj.id);
+                        }}
+                      >
+                        <Trash2 size={11} />
+                      </button>
+                    </div>
+                  </div>
+                  {hasChildren && !isCollapsed && children.map((child) => renderNode(child, depth + 1))}
+                </React.Fragment>
+              );
+            };
+
+            return roots.map((r) => renderNode(r, 0));
+          })()}
         </div>
 
         <div className="tool-grid" style={{ marginTop: 8 }}>
@@ -2689,7 +2897,10 @@ export const ModelerWorkspace: React.FC = () => {
           </button>
           <button
             className={`btn sm ${rigTestMode ? 'primary' : ''}`}
-            onClick={toggleRigTestMode}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              toggleRigTestMode();
+            }}
             title="Open Live Rig / Mechanics Test Controls"
           >
             <Play size={12} /> Test Rig
@@ -2751,7 +2962,7 @@ export const ModelerWorkspace: React.FC = () => {
       <div className="divider" />
 
       <div>
-        <div className="section-title">Lighting Studio</div>
+        <div className="section-title">{t('lightingStudio')}</div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div className="field-row">
             <label>Preset</label>
@@ -2822,7 +3033,7 @@ export const ModelerWorkspace: React.FC = () => {
       <div className="divider" />
 
       <div>
-        <div className="section-title">HDRI & Post-FX</div>
+        <div className="section-title">{t('hdriPostFx')}</div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
           <div className="field-row">
             <label>HDRI Map</label>
@@ -3097,7 +3308,10 @@ export const ModelerWorkspace: React.FC = () => {
 
           <button
             className={`btn sm ${rigTestMode ? 'primary' : ''}`}
-            onClick={toggleRigTestMode}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              toggleRigTestMode();
+            }}
             title="Test Hinges, Doors, Hood, Steering & Wheels live"
           >
             <Play size={13} /> {rigTestMode ? 'Rig ON' : 'Test Rig'}
@@ -3919,10 +4133,10 @@ export const ModelerWorkspace: React.FC = () => {
 
   return (
     <ResizableLayout
-      leftTitle="Scene & Tools"
+      leftTitle={t('sceneAndTools')}
       leftContent={leftContent}
       centerContent={centerContent}
-      rightTitle="Inspector"
+      rightTitle={t('inspector')}
       rightHeaderExtra={
         selectedObj ? <span className="badge-pill">{selectedObj.primitive}</span> : null
       }

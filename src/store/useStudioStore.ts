@@ -18,6 +18,19 @@ import {
   type LodConfig,
 } from '../utils/lodAndPhysics';
 import {
+  createBonePreset,
+  createDefaultAnimationClip,
+  type AnimationClipData,
+  type SkeletonBone,
+} from '../utils/animationEngine';
+import { createVoxelPreset, voxelKey } from '../utils/voxelEngine';
+import {
+  persistUserPlugins,
+  readUserPlugins,
+  type StudioPlugin,
+} from '../utils/pluginSystem';
+import { detectInitialLanguage, type StudioLanguage } from '../utils/i18n';
+import {
   deriveNormalAndRoughnessFromCanvas,
   generateTextureMaps,
   type TexturePattern,
@@ -34,14 +47,19 @@ import {
   type ModifierType,
 } from '../utils/modifiers';
 import { evaluateBooleanCSG } from '../utils/csg';
-import { DEFAULT_JOINT, wouldCreateJointCycle } from '../utils/rigEvaluator';
+import {
+  collectDescendantIds,
+  createBaseMatrix,
+  DEFAULT_JOINT,
+  wouldCreateJointCycle,
+} from '../utils/rigEvaluator';
 import {
   buildLuminaGTCoupeObjects,
   type BuiltinModelId,
 } from '../utils/builtinCarLibrary';
 import type { ImportedMeshEntry } from '../utils/importers';
 
-export type StudioTab = 'modeler' | 'textures' | 'shaders' | 'assets';
+export type StudioTab = 'modeler' | 'textures' | 'shaders' | 'animation' | 'voxel' | 'plugins' | 'assets';
 export type StudioTheme = 'dark' | 'light';
 export type EditorMode = 'object' | 'edit' | 'paint';
 export type EditSubMode = 'vertex' | 'edge' | 'face';
@@ -223,6 +241,7 @@ interface StudioState {
   savedProjects: SavedProjectEntry[];
   activeTab: StudioTab;
   theme: StudioTheme;
+  language: StudioLanguage;
   projectName: string;
 
   // Settings & MCP
@@ -246,6 +265,7 @@ interface StudioState {
   redoStack: HistoryEntry[];
   selectedObjectId: string | null;
   selectedObjectIds: string[];
+  collapsedObjectIds: string[];
   isolatedObjectId: string | null;
   editorMode: EditorMode;
   editSubMode: EditSubMode;
@@ -274,6 +294,14 @@ interface StudioState {
   maxBackups: number;
   lastAutosaveAt: string | null;
   localBackups: LocalBackupEntry[];
+
+  // Stage 5: Skeletal Animation, Voxel Workbench & Plugin System
+  skeletonBones: SkeletonBone[];
+  animationClips: AnimationClipData[];
+  activeClipId: string;
+  voxels: Record<string, string>;
+  voxelSize: number;
+  userPlugins: StudioPlugin[];
 
   // Edit mode sub-element selections
   selectedVertexKeys: string[];
@@ -335,6 +363,7 @@ interface StudioState {
 
   setActiveTab: (tab: StudioTab) => void;
   setTheme: (theme: StudioTheme) => void;
+  setLanguage: (lang: StudioLanguage) => void;
   toggleTheme: () => void;
   setProjectName: (name: string) => void;
 
@@ -406,6 +435,11 @@ interface StudioState {
   redo: () => void;
 
   selectObject: (id: string | null, additive?: boolean) => void;
+  toggleObjectCollapsed: (id: string) => void;
+  expandAllObjects: () => void;
+  collapseAllObjects: () => void;
+  toggleObjectVisibility: (id: string) => void;
+  reparentObject: (childId: string, newParentId: string | null) => void;
   toggleIsolateObject: (id?: string | null) => void;
   addObject: (primitive: PrimitiveType) => void;
   importMeshes: (entries: ImportedMeshEntry[], sourceName: string) => void;
@@ -453,12 +487,32 @@ interface StudioState {
   createLocalBackup: (reason?: string) => LocalBackupEntry;
   restoreLocalBackup: (backupId: string) => void;
 
+  // Stage 5 actions
+  setSkeletonBones: (bones: SkeletonBone[]) => void;
+  addSkeletonBone: (parentId: string | null, name?: string) => void;
+  updateSkeletonBone: (id: string, patch: Partial<SkeletonBone>) => void;
+  removeSkeletonBone: (id: string) => void;
+  selectAnimationClip: (id: string) => void;
+  addAnimationClip: (name?: string) => void;
+  updateAnimationClip: (id: string, patch: Partial<AnimationClipData>) => void;
+  removeAnimationClip: (id: string) => void;
+
+  setVoxel: (x: number, y: number, z: number, color: string) => void;
+  removeVoxel: (x: number, y: number, z: number) => void;
+  clearVoxels: () => void;
+  loadVoxelPreset: (preset: 'robot' | 'tower' | 'car') => void;
+  setVoxelSize: (size: number) => void;
+
+  addUserPlugin: (plugin: Omit<StudioPlugin, 'id'>) => StudioPlugin;
+  updateUserPlugin: (id: string, patch: Partial<StudioPlugin>) => void;
+  removeUserPlugin: (id: string) => void;
+
   // Custom Primitives & Standard Library
   saveObjectAsPrimitive: (objectId: string, customName?: string) => CustomPrimitiveAsset | null;
   loadCustomPrimitive: (asset: CustomPrimitiveAsset) => void;
   unloadCustomPrimitive: (primitiveId: string) => void;
   spawnCustomPrimitive: (primitiveId: string) => void;
-  spawnBuiltinModel: (modelId: BuiltinModelId, replaceScene?: boolean) => void;
+  spawnBuiltinModel: (modelId: BuiltinModelId, replaceScene?: boolean, allowDuplicate?: boolean) => void;
 
   // Full Project Save / Load
   serializeProject: () => string;
@@ -505,8 +559,44 @@ interface StudioState {
   removeCustomLibraryItem: (itemId: string) => void;
 }
 
-let uidCounter = 10;
+let uidCounter = 100;
+let lastBuiltinSpawnTs = 0;
 const nextId = (prefix: string) => `${prefix}_${++uidCounter}`;
+
+function syncUidCounterFromItems(
+  objects: SceneObject[],
+  textures: TextureAsset[] = [],
+  shaders: ShaderAsset[] = []
+) {
+  const bump = (id?: string | null) => {
+    if (!id) return;
+    const m = id.match(/_(\d+)$/);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (Number.isFinite(n) && n >= uidCounter) {
+        uidCounter = n + 1;
+      }
+    }
+  };
+  for (const o of objects) {
+    bump(o.id);
+    for (const mod of o.modifiers ?? []) bump(mod.id);
+  }
+  for (const t of textures) bump(t.id);
+  for (const s of shaders) bump(s.id);
+}
+
+function dedupeObjectsById(objects: SceneObject[]): SceneObject[] {
+  const seen = new Set<string>();
+  const out: SceneObject[] = [];
+  for (const o of objects) {
+    if (!seen.has(o.id)) {
+      seen.add(o.id);
+      out.push(o);
+    }
+  }
+  return out;
+}
 
 function readStorage(key: string, fallback: string): string {
   if (typeof window === 'undefined') return fallback;
@@ -805,6 +895,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   savedProjects: readSavedProjects(),
   activeTab: 'modeler',
   theme: initialTheme,
+  language: detectInitialLanguage(),
   projectName: 'LuminaAsset_01',
 
   settingsOpen: false,
@@ -825,6 +916,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   redoStack: [],
   selectedObjectId: 'obj_1',
   selectedObjectIds: ['obj_1'],
+  collapsedObjectIds: [],
   isolatedObjectId: null,
   editorMode: 'object',
   editSubMode: 'face',
@@ -836,7 +928,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   showColliders: false,
   rigTestMode: false,
   rigPlaying: false,
-  statusMessage: 'Ready — LuBench v0.5.0 (Game Prefabs, LODs, Live Link & .lubench Workspace)',
+  statusMessage: 'Ready — LuBench v1.0.3 (EN / DE / RU, Hierarchy Tree, Animation, Voxels & Plugins)',
 
   prefabMeta: {
     category: 'Props',
@@ -864,6 +956,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   maxBackups: Number(readStorage('lubench_max_backups', '10')) || 10,
   lastAutosaveAt: null,
   localBackups: readLocalBackups(),
+
+  skeletonBones: createBonePreset('tentacle'),
+  animationClips: [createDefaultAnimationClip('obj_1')],
+  activeClipId: 'clip_1',
+  voxels: createVoxelPreset('robot'),
+  voxelSize: 0.22,
+  userPlugins: readUserPlugins(),
 
   selectedVertexKeys: [],
   selectedEdgeKeys: [],
@@ -1090,6 +1189,17 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     applyThemeToDom(theme);
     set({ theme, statusMessage: `Switched to ${theme} theme` });
   },
+  setLanguage: (language) => {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('lubench_lang', language);
+    }
+    const labels: Record<StudioLanguage, string> = {
+      en: 'Language: English',
+      de: 'Sprache: Deutsch',
+      ru: 'Язык: Русский',
+    };
+    set({ language, statusMessage: labels[language] });
+  },
   toggleTheme: () => {
     const next: StudioTheme = get().theme === 'dark' ? 'light' : 'dark';
     applyThemeToDom(next);
@@ -1271,8 +1381,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set((s) => {
       if (s.undoStack.length === 0) return s;
       const previous = s.undoStack[s.undoStack.length - 1];
+      const safeObjects = dedupeObjectsById(previous.objects);
+      syncUidCounterFromItems(safeObjects, previous.textures, previous.shaders);
       return {
-        objects: previous.objects,
+        objects: safeObjects,
         textures: previous.textures,
         shaders: previous.shaders,
         undoStack: s.undoStack.slice(0, -1),
@@ -1288,8 +1400,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set((s) => {
       if (s.redoStack.length === 0) return s;
       const next = s.redoStack[s.redoStack.length - 1];
+      const safeObjects = dedupeObjectsById(next.objects);
+      syncUidCounterFromItems(safeObjects, next.textures, next.shaders);
       return {
-        objects: next.objects,
+        objects: safeObjects,
         textures: next.textures,
         shaders: next.shaders,
         redoStack: s.redoStack.slice(0, -1),
@@ -1334,6 +1448,74 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         selectedFaceIndices: [],
       };
     }),
+
+  toggleObjectCollapsed: (id) =>
+    set((s) => {
+      const exists = s.collapsedObjectIds.includes(id);
+      return {
+        collapsedObjectIds: exists
+          ? s.collapsedObjectIds.filter((x) => x !== id)
+          : [...s.collapsedObjectIds, id],
+      };
+    }),
+
+  expandAllObjects: () => set({ collapsedObjectIds: [] }),
+
+  collapseAllObjects: () =>
+    set((s) => {
+      const parents = new Set<string>();
+      for (const o of s.objects) {
+        if (o.joint && o.joint.type !== 'none' && o.joint.parentId) {
+          parents.add(o.joint.parentId);
+        }
+      }
+      return { collapsedObjectIds: Array.from(parents) };
+    }),
+
+  toggleObjectVisibility: (id) =>
+    set((s) => {
+      const target = s.objects.find((o) => o.id === id);
+      if (!target) return s;
+      const nextVisible = !target.visible;
+      const affected = new Set<string>([id, ...collectDescendantIds(s.objects, id)]);
+      return {
+        objects: s.objects.map((o) => (affected.has(o.id) ? { ...o, visible: nextVisible } : o)),
+      };
+    }),
+
+  reparentObject: (childId, newParentId) => {
+    const st = get();
+    if (childId === newParentId) return;
+    if (newParentId && wouldCreateJointCycle(st.objects, childId, newParentId)) {
+      set({ statusMessage: 'Cannot reparent object into its own descendant' });
+      return;
+    }
+    const child = st.objects.find((o) => o.id === childId);
+    if (!child) return;
+    get().pushUndoSnapshot(newParentId ? `Parent ${child.name}` : `Unparent ${child.name}`);
+    set((s) => ({
+      objects: s.objects.map((o) => {
+        if (o.id !== childId) return o;
+        if (!newParentId) {
+          return {
+            ...o,
+            joint: { ...o.joint, parentId: null, type: o.joint.type === 'weld' ? 'none' : o.joint.type },
+          };
+        }
+        return {
+          ...o,
+          joint: {
+            ...o.joint,
+            type: o.joint.type === 'none' ? 'weld' : o.joint.type,
+            parentId: newParentId,
+          },
+        };
+      }),
+      statusMessage: newParentId
+        ? `Attached "${child.name}" to parent in hierarchy`
+        : `Detached "${child.name}" to scene root`,
+    }));
+  },
 
   toggleIsolateObject: (id) =>
     set((s) => {
@@ -1441,51 +1623,99 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   duplicateObject: (id) => {
-    const src = get().objects.find((o) => o.id === id);
+    const st = get();
+    const src = st.objects.find((o) => o.id === id);
     if (!src) return;
     get().pushUndoSnapshot(`Duplicate ${src.name}`);
-    const copyId = nextId('obj');
-    const copy: SceneObject = {
-      ...src,
-      id: copyId,
-      name: `${src.name}_Copy`,
-      position: { x: src.position.x + 1.2, y: src.position.y, z: src.position.z },
-      rotation: { ...src.rotation },
-      scale: { ...src.scale },
-      material: { ...src.material },
-      collider: { ...src.collider },
-      joint: { ...DEFAULT_JOINT },
-      modifiers: src.modifiers.map((m) => ({ ...m, id: nextId('mod') })),
-      customMesh: src.customMesh
-        ? { positions: [...src.customMesh.positions], uvs: [...src.customMesh.uvs] }
-        : null,
-    };
+    syncUidCounterFromItems(st.objects, st.textures, st.shaders);
+
+    const subtreeIds = [id, ...collectDescendantIds(st.objects, id)];
+    const subtreeObjs = subtreeIds
+      .map((sid) => st.objects.find((o) => o.id === sid))
+      .filter((o): o is SceneObject => Boolean(o));
+
+    const idMap = new Map<string, string>();
+    for (const o of subtreeObjs) {
+      idMap.set(o.id, nextId('obj'));
+    }
+
+    const copies: SceneObject[] = subtreeObjs.map((o) => {
+      const newId = idMap.get(o.id)!;
+      const isRoot = o.id === id;
+      const mappedParentId = o.joint?.parentId ? (idMap.get(o.joint.parentId) ?? o.joint.parentId) : null;
+      const mappedLinkedId = o.joint?.linkedSourceId
+        ? (idMap.get(o.joint.linkedSourceId) ?? o.joint.linkedSourceId)
+        : null;
+      return {
+        ...o,
+        id: newId,
+        name: isRoot ? `${o.name}_Copy` : o.name,
+        position: isRoot
+          ? { x: o.position.x + (subtreeObjs.length > 1 ? 2.6 : 1.2), y: o.position.y, z: o.position.z }
+          : { ...o.position },
+        rotation: { ...o.rotation },
+        scale: { ...o.scale },
+        material: { ...o.material },
+        collider: { ...o.collider, offset: o.collider.offset ? { ...o.collider.offset } : undefined },
+        joint: isRoot
+          ? { ...DEFAULT_JOINT }
+          : {
+              ...(o.joint ?? DEFAULT_JOINT),
+              parentId: mappedParentId,
+              linkedSourceId: mappedLinkedId,
+              anchor: { ...(o.joint?.anchor ?? DEFAULT_JOINT.anchor) },
+              axis: { ...(o.joint?.axis ?? DEFAULT_JOINT.axis) },
+              steerAxis: o.joint?.steerAxis ? { ...o.joint.steerAxis } : { x: 0, y: 1, z: 0 },
+            },
+        modifiers: o.modifiers.map((m) => ({ ...m, id: nextId('mod') })),
+        customMesh: o.customMesh
+          ? { positions: [...o.customMesh.positions], uvs: [...o.customMesh.uvs] }
+          : null,
+        tags: o.tags ? [...o.tags] : undefined,
+        customProps: o.customProps ? { ...o.customProps } : undefined,
+      };
+    });
+
+    const newRootId = idMap.get(id)!;
     set((s) => ({
-      objects: [...s.objects, copy],
-      selectedObjectId: copyId,
-      selectedObjectIds: [copyId],
+      objects: [...s.objects, ...copies],
+      selectedObjectId: newRootId,
+      selectedObjectIds: [newRootId],
+      collapsedObjectIds:
+        copies.length > 1 ? [...s.collapsedObjectIds, newRootId] : s.collapsedObjectIds,
       selectedVertexKeys: [],
       selectedEdgeKeys: [],
       selectedFaceIndices: [],
-      statusMessage: `Duplicated ${src.name}`,
+      statusMessage:
+        copies.length > 1
+          ? `Duplicated "${src.name}" hierarchy (${copies.length} parts)`
+          : `Duplicated ${src.name}`,
     }));
   },
 
   removeObject: (id) => {
     get().pushUndoSnapshot('Delete object');
     set((s) => {
-      const next = s.objects.filter((o) => o.id !== id);
+      const toRemove = new Set<string>([id, ...collectDescendantIds(s.objects, id)]);
+      const next = s.objects.filter((o) => !toRemove.has(o.id));
       const selectedObjectId =
-        s.selectedObjectId === id ? (next[0]?.id ?? null) : s.selectedObjectId;
+        s.selectedObjectId && toRemove.has(s.selectedObjectId)
+          ? (next[0]?.id ?? null)
+          : s.selectedObjectId;
       return {
         objects: next,
         selectedObjectId,
         selectedObjectIds: selectedObjectId ? [selectedObjectId] : [],
-        isolatedObjectId: s.isolatedObjectId === id ? null : s.isolatedObjectId,
+        collapsedObjectIds: s.collapsedObjectIds.filter((cid) => !toRemove.has(cid)),
+        isolatedObjectId:
+          s.isolatedObjectId && toRemove.has(s.isolatedObjectId) ? null : s.isolatedObjectId,
         selectedVertexKeys: [],
         selectedEdgeKeys: [],
         selectedFaceIndices: [],
-        statusMessage: 'Object removed',
+        statusMessage:
+          toRemove.size > 1
+            ? `Removed hierarchy (${toRemove.size} parts)`
+            : 'Object removed',
       };
     });
   },
@@ -1809,6 +2039,127 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     });
   },
 
+  // --- Stage 5: Skeletal Animation & Timeline ---
+  setSkeletonBones: (skeletonBones) => set({ skeletonBones }),
+
+  addSkeletonBone: (parentId, name) =>
+    set((s) => {
+      const parent = parentId ? s.skeletonBones.find((b) => b.id === parentId) : null;
+      const head = parent ? { ...parent.tail } : { x: 0, y: 0, z: 0 };
+      const tail = { x: head.x, y: head.y + 0.5, z: head.z };
+      const id = nextId('bone');
+      const bone: SkeletonBone = {
+        id,
+        name: name?.trim() || `Bone_${s.skeletonBones.length + 1}`,
+        parentId: parent?.id ?? null,
+        head,
+        tail,
+        rotation: { x: 0, y: 0, z: 0 },
+      };
+      return {
+        skeletonBones: [...s.skeletonBones, bone],
+        statusMessage: `Added bone "${bone.name}"`,
+      };
+    }),
+
+  updateSkeletonBone: (id, patch) =>
+    set((s) => ({
+      skeletonBones: s.skeletonBones.map((b) => (b.id === id ? { ...b, ...patch } : b)),
+    })),
+
+  removeSkeletonBone: (id) =>
+    set((s) => ({
+      skeletonBones: s.skeletonBones
+        .filter((b) => b.id !== id)
+        .map((b) => (b.parentId === id ? { ...b, parentId: null } : b)),
+      animationClips: s.animationClips.map((c) => ({
+        ...c,
+        boneKeys: c.boneKeys.filter((k) => k.boneId !== id),
+      })),
+    })),
+
+  selectAnimationClip: (activeClipId) => set({ activeClipId }),
+
+  addAnimationClip: (name) =>
+    set((s) => {
+      const id = nextId('clip');
+      const clip: AnimationClipData = {
+        ...createDefaultAnimationClip(s.selectedObjectId ?? s.objects[0]?.id ?? null),
+        id,
+        name: name?.trim() || `Clip_${s.animationClips.length + 1}`,
+      };
+      return {
+        animationClips: [...s.animationClips, clip],
+        activeClipId: id,
+        statusMessage: `Created animation clip "${clip.name}"`,
+      };
+    }),
+
+  updateAnimationClip: (id, patch) =>
+    set((s) => ({
+      animationClips: s.animationClips.map((c) => (c.id === id ? { ...c, ...patch } : c)),
+    })),
+
+  removeAnimationClip: (id) =>
+    set((s) => {
+      if (s.animationClips.length <= 1) return s;
+      const next = s.animationClips.filter((c) => c.id !== id);
+      return {
+        animationClips: next,
+        activeClipId: s.activeClipId === id ? next[0].id : s.activeClipId,
+      };
+    }),
+
+  // --- Stage 5: Voxel Workbench ---
+  setVoxel: (x, y, z, color) =>
+    set((s) => ({
+      voxels: { ...s.voxels, [voxelKey(x, y, z)]: color },
+    })),
+
+  removeVoxel: (x, y, z) =>
+    set((s) => {
+      const k = voxelKey(x, y, z);
+      if (!(k in s.voxels)) return s;
+      const next = { ...s.voxels };
+      delete next[k];
+      return { voxels: next };
+    }),
+
+  clearVoxels: () => set({ voxels: {}, statusMessage: 'Cleared Voxel Workbench grid' }),
+
+  loadVoxelPreset: (preset) =>
+    set({
+      voxels: createVoxelPreset(preset),
+      statusMessage: `Loaded Voxel preset: ${preset}`,
+    }),
+
+  setVoxelSize: (voxelSize) => set({ voxelSize: Math.max(0.05, Math.min(1.0, voxelSize)) }),
+
+  // --- Stage 5: User Plugins ---
+  addUserPlugin: (input) => {
+    const plugin: StudioPlugin = { ...input, id: `plg_user_${Date.now().toString(36)}`, builtin: false };
+    set((s) => {
+      const next = [plugin, ...s.userPlugins];
+      persistUserPlugins(next);
+      return { userPlugins: next, statusMessage: `Created plugin "${plugin.name}"` };
+    });
+    return plugin;
+  },
+
+  updateUserPlugin: (id, patch) =>
+    set((s) => {
+      const next = s.userPlugins.map((p) => (p.id === id ? { ...p, ...patch } : p));
+      persistUserPlugins(next);
+      return { userPlugins: next };
+    }),
+
+  removeUserPlugin: (id) =>
+    set((s) => {
+      const next = s.userPlugins.filter((p) => p.id !== id);
+      persistUserPlugins(next);
+      return { userPlugins: next, statusMessage: 'Deleted user plugin' };
+    }),
+
   updateObjectJoint: (id, patch) =>
     set((s) => {
       if (
@@ -1850,13 +2201,38 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const parentObj = st.objects.find((o) => o.id === parentId)!;
     const childIds = unique.filter((x) => x !== parentId);
 
+    const parentInv = createBaseMatrix(parentObj).invert();
+    const tmpPos = new THREE.Vector3();
+    const tmpQuat = new THREE.Quaternion();
+    const tmpScale = new THREE.Vector3();
+    const tmpEuler = new THREE.Euler();
+
     get().pushUndoSnapshot(`Weld to ${parentObj.name}`);
     set((s) => ({
       objects: s.objects.map((o) => {
         if (!childIds.includes(o.id)) return o;
         if (wouldCreateJointCycle(s.objects, o.id, parentId)) return o;
+        // Convert child's transform into parent-local coordinates so welding keeps exact visual position!
+        const childLocalMat = parentInv.clone().multiply(createBaseMatrix(o));
+        childLocalMat.decompose(tmpPos, tmpQuat, tmpScale);
+        tmpEuler.setFromQuaternion(tmpQuat);
         return {
           ...o,
+          position: {
+            x: Number(tmpPos.x.toFixed(4)),
+            y: Number(tmpPos.y.toFixed(4)),
+            z: Number(tmpPos.z.toFixed(4)),
+          },
+          rotation: {
+            x: Number(THREE.MathUtils.radToDeg(tmpEuler.x).toFixed(2)),
+            y: Number(THREE.MathUtils.radToDeg(tmpEuler.y).toFixed(2)),
+            z: Number(THREE.MathUtils.radToDeg(tmpEuler.z).toFixed(2)),
+          },
+          scale: {
+            x: Number(tmpScale.x.toFixed(4)),
+            y: Number(tmpScale.y.toFixed(4)),
+            z: Number(tmpScale.z.toFixed(4)),
+          },
           joint: {
             ...(o.joint ?? DEFAULT_JOINT),
             type: 'weld',
@@ -1864,7 +2240,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           },
         };
       }),
-      statusMessage: `Welded ${childIds.length} part(s) rigidly to "${parentObj.name}"`,
+      selectedObjectId: parentId,
+      selectedObjectIds: [parentId],
+      statusMessage: `Welded ${childIds.length} part(s) rigidly under "${parentObj.name}"`,
     }));
   },
 
@@ -1944,11 +2322,55 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }));
   },
 
-  spawnBuiltinModel: (modelId, replaceScene = false) => {
+  spawnBuiltinModel: (modelId, replaceScene = false, allowDuplicate = false) => {
     if (modelId !== 'lumina-gt-coupe') return;
+    // Debounce guard against rapid double-click or focused button Space/Enter re-triggers
+    const now = Date.now();
+    if (now - lastBuiltinSpawnTs < 350) return;
+    lastBuiltinSpawnTs = now;
+
+    const st = get();
+    syncUidCounterFromItems(st.objects, st.textures, st.shaders);
+
+    // Prevent accidental cloning when model is already spawned in the scene
+    const existingRoots = st.objects.filter(
+      (o) =>
+        (!o.joint || o.joint.type === 'none' || !o.joint.parentId) &&
+        o.name.startsWith('Car_Chassis_And_WheelWells')
+    );
+
+    if (!replaceScene && !allowDuplicate && existingRoots.length > 0) {
+      const existingRoot = existingRoots[0];
+      set({
+        showMainMenu: false,
+        activeTab: 'modeler',
+        editorMode: 'object',
+        selectedObjectId: existingRoot.id,
+        selectedObjectIds: [existingRoot.id],
+        statusMessage: `"Lumina GT Coupe" is already in the scene — selected root (use "+" to add a 2nd copy)`,
+      });
+      return;
+    }
+
     get().pushUndoSnapshot(replaceScene ? 'Load Lumina GT Coupe' : 'Spawn Lumina GT Coupe');
     const carObjects = buildLuminaGTCoupeObjects(nextId);
-    const rootId = carObjects[0]?.id ?? null;
+    const rootObj = carObjects[0];
+    const rootId = rootObj?.id ?? null;
+
+    // Offset additional explicit copies cleanly along X so copies NEVER stack on top of each other
+    if (!replaceScene && existingRoots.length > 0 && rootObj) {
+      rootObj.name = `Car_Chassis_And_WheelWells_${existingRoots.length + 1}`;
+      rootObj.position = { x: existingRoots.length * 2.8, y: 0, z: 0 };
+    }
+
+    // Auto-collapse root & sub-groups so Outliner shows 1 clean tree item instead of 43 flat lines!
+    const parentIdsToCollapse = new Set<string>();
+    for (const o of carObjects) {
+      if (o.joint && o.joint.type !== 'none' && o.joint.parentId) {
+        parentIdsToCollapse.add(o.joint.parentId);
+      }
+    }
+
     const totalTris = carObjects.reduce(
       (sum, o) => sum + (o.customMesh ? Math.floor(o.customMesh.positions.length / 9) : 0),
       0
@@ -1963,11 +2385,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         objects: carObjects,
         selectedObjectId: rootId,
         selectedObjectIds: rootId ? [rootId] : [],
+        collapsedObjectIds: Array.from(parentIdsToCollapse),
         isolatedObjectId: null,
         selectedVertexKeys: [],
         selectedEdgeKeys: [],
         selectedFaceIndices: [],
-        statusMessage: `Loaded Standard Library model "Lumina GT Coupe" (${carObjects.length} parts, ${totalTris.toLocaleString()} tris, 42 joints)`,
+        statusMessage: `Loaded "Lumina GT Coupe" (${carObjects.length} parts grouped in hierarchy, ${totalTris.toLocaleString()} tris)`,
       });
     } else {
       set((s) => ({
@@ -1977,8 +2400,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         objects: [...s.objects, ...carObjects],
         selectedObjectId: rootId,
         selectedObjectIds: rootId ? [rootId] : [],
+        collapsedObjectIds: Array.from(new Set([...s.collapsedObjectIds, ...parentIdsToCollapse])),
         isolatedObjectId: null,
-        statusMessage: `Spawned "Lumina GT Coupe" (${carObjects.length} parts, 42 rigged joints) from Standard Library`,
+        statusMessage: `Spawned "Lumina GT Coupe" (${carObjects.length} parts in tree, 42 rigged joints)`,
       }));
     }
   },
@@ -2008,17 +2432,31 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       throw new Error('Invalid .lubench.json file (missing objects array)');
     }
     get().pushUndoSnapshot('Load project');
-    const loadedObjects: SceneObject[] = parsed.objects.map((o: SceneObject) => ({
-      ...o,
-      modifiers: Array.isArray(o.modifiers) ? o.modifiers : [],
-      joint: o.joint ? { ...DEFAULT_JOINT, ...o.joint } : { ...DEFAULT_JOINT },
-    }));
+    const loadedObjects: SceneObject[] = dedupeObjectsById(
+      parsed.objects.map((o: SceneObject) => ({
+        ...o,
+        modifiers: Array.isArray(o.modifiers) ? o.modifiers : [],
+        joint: o.joint ? { ...DEFAULT_JOINT, ...o.joint } : { ...DEFAULT_JOINT },
+      }))
+    );
     const loadedTextures: TextureAsset[] = Array.isArray(parsed.textures)
       ? parsed.textures
       : get().textures;
     const loadedShaders: ShaderAsset[] = Array.isArray(parsed.shaders)
       ? parsed.shaders
       : get().shaders;
+    syncUidCounterFromItems(loadedObjects, loadedTextures, loadedShaders);
+
+    // Auto-collapse big parent hierarchies (>4 children) on load for a clean Outliner tree
+    const childCounts = new Map<string, number>();
+    for (const o of loadedObjects) {
+      const pid = o.joint && o.joint.type !== 'none' ? o.joint.parentId : null;
+      if (pid) childCounts.set(pid, (childCounts.get(pid) ?? 0) + 1);
+    }
+    const autoCollapsed = Array.from(childCounts.entries())
+      .filter(([, cnt]) => cnt >= 3)
+      .map(([pid]) => pid);
+
     set({
       projectName: typeof parsed.projectName === 'string' ? parsed.projectName : 'LoadedProject',
       ...(parsed.prefabMeta ? { prefabMeta: { ...get().prefabMeta, ...parsed.prefabMeta } } : {}),
@@ -2028,6 +2466,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       shaders: loadedShaders,
       selectedObjectId: loadedObjects[0]?.id ?? null,
       selectedObjectIds: loadedObjects[0] ? [loadedObjects[0].id] : [],
+      collapsedObjectIds: autoCollapsed,
       isolatedObjectId: null,
       selectedVertexKeys: [],
       selectedEdgeKeys: [],

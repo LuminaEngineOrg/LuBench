@@ -1,0 +1,351 @@
+export type StudioLanguage = 'en' | 'de' | 'ru';
+
+export const LANGUAGE_OPTIONS: { id: StudioLanguage; label: string; nativeLabel: string }[] = [
+  { id: 'en', label: 'English (ENG)', nativeLabel: 'English' },
+  { id: 'de', label: 'Deutsch (DE)', nativeLabel: 'Deutsch' },
+  { id: 'ru', label: 'Русский (RUS)', nativeLabel: 'Русский' },
+];
+
+const EN = {
+  // Topbar & Navigation
+  menu: 'Menu',
+  save: 'Save',
+  settings: 'Settings',
+  light: 'Light',
+  dark: 'Dark',
+  tabModeler: '3D Modeler',
+  tabTextures: 'Textures',
+  tabShaders: 'Shaders',
+  tabAnimation: 'Animation',
+  tabVoxel: 'Voxel',
+  tabPlugins: 'Plugins',
+  tabAssets: 'Assets & Export',
+  statusObjects: 'Objects',
+  statusFly: 'Fly',
+  statusIsolate: 'Isolate',
+  statusJoin: 'Join',
+  statusXray: 'X-Ray',
+  statusBox: 'Box',
+
+  // Main Menu
+  welcomeTitle: 'Welcome to LuBench',
+  welcomeSubtitle:
+    '3D Modeling, PBR Texture Studio, Visual Shader Graph, Skeletal Animation, Voxel Workbench, Plugins & Game Asset Packager for LuminaEngine.',
+  continueProject: 'Continue',
+  saveCurrent: 'Save Current',
+  newBlankTitle: 'New Blank Object',
+  newBlankDesc:
+    'Starts a clean empty scene with a single default unstyled 1×1×1 Cube (no texture or shader).',
+  projectNamePlaceholder: 'Project name (optional)',
+  create: 'Create',
+  activeWorkspaceTitle: 'Active Workspace',
+  currentlyLoaded: 'Currently loaded',
+  openWorkspace: 'Open Workspace',
+  carLibraryDesc:
+    'Standard built-in rigged Sports Coupe (43 parts, V8 engine, cabin interior, opening doors/hood/trunk & steering).',
+  openCarProject: 'Open Car Project',
+  openWorkspaceCardTitle: 'Open .lubench Workspace',
+  openWorkspaceCardDesc:
+    'Open a structured .lubench project folder with rolling backups or load a standalone .lubench.json file.',
+  openFolder: 'Open Folder',
+  file: 'File',
+  savedProjects: 'Saved Projects',
+  noSavedProjects: 'No saved projects yet — click Save in the topbar to store snapshots here.',
+  open: 'Open',
+
+  // Settings Modal
+  settingsTitle: 'LuBench Settings & Workspace',
+  settingsGeneral: 'General & Save',
+  settingsMcp: 'MCP Server',
+  settingsPrimitives: 'Primitives',
+  saveFolderTitle: 'Save & Export Folder',
+  saveFolderDesc:
+    'Choose a folder on disk where exports (.glb, .obj, .luasset.json, .luprefab.json, projects) are written directly in Tauri desktop mode.',
+  browse: 'Browse',
+  directSaveLabel: 'Write directly to Save Folder (skip download prompt)',
+  projectWorkspaceTitle: 'Project Workspace (.lubench.json)',
+  saveFullProject: 'Save Full Project',
+  loadProject: 'Load Project',
+  editorPreferencesTitle: 'Editor Preferences',
+  languageLabel: 'Interface Language',
+  uiThemeLabel: 'UI Theme',
+  darkStudio: 'Dark Studio',
+  lightStudio: 'Light Studio',
+  updaterTitle: 'Tauri Auto-Updater',
+  updaterChannel: 'Release channel: GitHub Releases (.msi / .nsis, .AppImage, .dmg)',
+  checkUpdates: 'Check for Updates',
+  checkingUpdates: 'Checking...',
+  viewportNavTitle: 'Viewport & Navigation',
+  xrayModeLabel: 'X-Ray Mode (show/pick back vertices & edges)',
+  defaultFlySpeedLabel: 'Default Fly Speed',
+
+  // Workspace Panels
+  sceneAndTools: 'Scene & Tools',
+  inspector: 'Inspector',
+  hierarchy: 'Hierarchy',
+  standardLibrary: 'Standard Library',
+  lightingStudio: 'Lighting Studio',
+  hdriPostFx: 'HDRI & Post-FX',
+  objectMode: 'Object',
+  editMode: 'Edit',
+  paintMode: 'Paint',
+  testRig: 'Test Rig',
+  rigOn: 'Rig ON',
+  materials: 'Materials',
+  bloom: 'Bloom',
+  shaderLab: 'Shader Lab',
+  shaderGraph: 'Shader Graph',
+  glslCodeIde: 'GLSL Code IDE',
+  materialLibrary: 'Material & Shader Library',
+  pbrPreview: 'PBR Preview',
+  rigAndClips: 'Rig & Clips',
+  poseAndMorph: 'Pose & Morph',
+  play: 'Play',
+  pause: 'Pause',
+  skeleton: 'Skeleton',
+  voxelWorkbench: 'Voxel Workbench',
+  greedyMesher: 'Greedy Mesher',
+  pluginsAndScripts: 'Plugins & Scripts',
+  scriptingApi: 'Scripting API',
+  prefabAndPhysics: 'Prefab & Physics (.luprefab)',
+  lodAndOptimizer: 'LOD & Optimizer',
+  liveLinkTab: 'Live Link (LuminaEngine)',
+  workspaceAndCode: '.lubench Workspace & Code',
+} as const;
+
+export type TranslationKey = keyof typeof EN;
+
+const DE: Record<TranslationKey, string> = {
+  // Topbar & Navigation
+  menu: 'Menü',
+  save: 'Speichern',
+  settings: 'Einstellungen',
+  light: 'Hell',
+  dark: 'Dunkel',
+  tabModeler: '3D-Modellierer',
+  tabTextures: 'Texturen',
+  tabShaders: 'Shader',
+  tabAnimation: 'Animation',
+  tabVoxel: 'Voxel',
+  tabPlugins: 'Plugins',
+  tabAssets: 'Assets & Export',
+  statusObjects: 'Objekte',
+  statusFly: 'Flug',
+  statusIsolate: 'Isolieren',
+  statusJoin: 'Verbinden',
+  statusXray: 'Röntgen',
+  statusBox: 'Rahmen',
+
+  // Main Menu
+  welcomeTitle: 'Willkommen bei LuBench',
+  welcomeSubtitle:
+    '3D-Modellierung, PBR-Texturstudio, visueller Shader-Graph, Skelettanimation, Voxel-Werkbank, Plugins & Spiel-Asset-Packer für LuminaEngine.',
+  continueProject: 'Fortsetzen',
+  saveCurrent: 'Aktuelles speichern',
+  newBlankTitle: 'Neues leeres Objekt',
+  newBlankDesc:
+    'Startet eine leere Szene mit einem einzelnen ungestylten 1×1×1-Würfel (ohne Textur oder Shader).',
+  projectNamePlaceholder: 'Projektname (optional)',
+  create: 'Erstellen',
+  activeWorkspaceTitle: 'Aktiver Arbeitsbereich',
+  currentlyLoaded: 'Aktuell geladen',
+  openWorkspace: 'Arbeitsbereich öffnen',
+  carLibraryDesc:
+    'Integriertes geriggtes Sportcoupé (43 Teile, V8-Motor, Innenraum, öffnende Türen/Haube/Kofferraum & Lenkung).',
+  openCarProject: 'Auto-Projekt öffnen',
+  openWorkspaceCardTitle: '.lubench-Workspace öffnen',
+  openWorkspaceCardDesc:
+    'Öffnen Sie einen strukturierten .lubench-Projektordner mit Backups oder laden Sie eine .lubench.json-Datei.',
+  openFolder: 'Ordner öffnen',
+  file: 'Datei',
+  savedProjects: 'Gespeicherte Projekte',
+  noSavedProjects: 'Noch keine gespeicherten Projekte — klicken Sie oben auf Speichern.',
+  open: 'Öffnen',
+
+  // Settings Modal
+  settingsTitle: 'LuBench Einstellungen & Workspace',
+  settingsGeneral: 'Allgemein & Speichern',
+  settingsMcp: 'MCP-Server',
+  settingsPrimitives: 'Primitive',
+  saveFolderTitle: 'Speicher- & Exportordner',
+  saveFolderDesc:
+    'Wählen Sie einen lokalen Ordner, in den Exporte (.glb, .obj, .luasset.json, .luprefab.json, Projekte) im Tauri-Desktopmodus direkt geschrieben werden.',
+  browse: 'Durchsuchen',
+  directSaveLabel: 'Direkt in den Speicherordner schreiben (ohne Download-Dialog)',
+  projectWorkspaceTitle: 'Projekt-Workspace (.lubench.json)',
+  saveFullProject: 'Gesamtes Projekt speichern',
+  loadProject: 'Projekt laden',
+  editorPreferencesTitle: 'Editor-Einstellungen',
+  languageLabel: 'Sprache der Oberfläche',
+  uiThemeLabel: 'UI-Design',
+  darkStudio: 'Dunkles Studio',
+  lightStudio: 'Helles Studio',
+  updaterTitle: 'Tauri Auto-Updater',
+  updaterChannel: 'Release-Kanal: GitHub Releases (.msi / .nsis, .AppImage, .dmg)',
+  checkUpdates: 'Nach Updates suchen',
+  checkingUpdates: 'Prüfe...',
+  viewportNavTitle: 'Viewport & Navigation',
+  xrayModeLabel: 'Röntgenmodus (verdeckte Vertices & Kanten anzeigen/wählen)',
+  defaultFlySpeedLabel: 'Standard-Fluggeschwindigkeit',
+
+  // Workspace Panels
+  sceneAndTools: 'Szene & Werkzeuge',
+  inspector: 'Inspektor',
+  hierarchy: 'Hierarchie',
+  standardLibrary: 'Standardbibliothek',
+  lightingStudio: 'Lichtstudio',
+  hdriPostFx: 'HDRI & Post-FX',
+  objectMode: 'Objekt',
+  editMode: 'Bearbeiten',
+  paintMode: 'Malen',
+  testRig: 'Rig testen',
+  rigOn: 'Rig AN',
+  materials: 'Materialien',
+  bloom: 'Bloom',
+  shaderLab: 'Shader-Labor',
+  shaderGraph: 'Shader-Graph',
+  glslCodeIde: 'GLSL-Code-IDE',
+  materialLibrary: 'Material- & Shader-Bibliothek',
+  pbrPreview: 'PBR-Vorschau',
+  rigAndClips: 'Rig & Clips',
+  poseAndMorph: 'Pose & Morph',
+  play: 'Abspielen',
+  pause: 'Pause',
+  skeleton: 'Skelett',
+  voxelWorkbench: 'Voxel-Werkbank',
+  greedyMesher: 'Greedy-Mesher',
+  pluginsAndScripts: 'Plugins & Skripte',
+  scriptingApi: 'Skript-API',
+  prefabAndPhysics: 'Prefab & Physik (.luprefab)',
+  lodAndOptimizer: 'LOD & Optimierer',
+  liveLinkTab: 'Live Link (LuminaEngine)',
+  workspaceAndCode: '.lubench Workspace & Code',
+};
+
+const RU: Record<TranslationKey, string> = {
+  // Topbar & Navigation
+  menu: 'Меню',
+  save: 'Сохранить',
+  settings: 'Настройки',
+  light: 'Светлая',
+  dark: 'Тёмная',
+  tabModeler: '3D-моделирование',
+  tabTextures: 'Текстуры',
+  tabShaders: 'Шейдеры',
+  tabAnimation: 'Анимация',
+  tabVoxel: 'Воксели',
+  tabPlugins: 'Плагины',
+  tabAssets: 'Ассеты и экспорт',
+  statusObjects: 'Объекты',
+  statusFly: 'Полёт',
+  statusIsolate: 'Изоляция',
+  statusJoin: 'Объединить',
+  statusXray: 'Рентген',
+  statusBox: 'Рамка',
+
+  // Main Menu
+  welcomeTitle: 'Добро пожаловать в LuBench',
+  welcomeSubtitle:
+    '3D-моделирование, студия PBR-текстур, визуальный Shader Graph, скелетная анимация, воксельный режим, плагины и сборка ассетов для LuminaEngine.',
+  continueProject: 'Продолжить',
+  saveCurrent: 'Сохранить текущий',
+  newBlankTitle: 'Новый пустой объект',
+  newBlankDesc:
+    'Создаёт чистую сцену с одним базовым кубом 1×1×1 без текстур и шейдеров.',
+  projectNamePlaceholder: 'Имя проекта (необязательно)',
+  create: 'Создать',
+  activeWorkspaceTitle: 'Активная сцена',
+  currentlyLoaded: 'Сейчас открыто',
+  openWorkspace: 'Открыть студию',
+  carLibraryDesc:
+    'Встроенное ригованное спорткупе (43 детали, двигатель V8, салон, открывающиеся двери/капот/багажник и рулевое управление).',
+  openCarProject: 'Открыть авто-проект',
+  openWorkspaceCardTitle: 'Открыть .lubench Workspace',
+  openWorkspaceCardDesc:
+    'Откройте папку проекта .lubench с резервными копиями или загрузите отдельный файл .lubench.json.',
+  openFolder: 'Открыть папку',
+  file: 'Файл',
+  savedProjects: 'Сохранённые проекты',
+  noSavedProjects: 'Пока нет сохранённых проектов — нажмите «Сохранить» в верхней панели.',
+  open: 'Открыть',
+
+  // Settings Modal
+  settingsTitle: 'Настройки LuBench и Workspace',
+  settingsGeneral: 'Основные и сохранение',
+  settingsMcp: 'MCP-сервер',
+  settingsPrimitives: 'Примитивы',
+  saveFolderTitle: 'Папка сохранения и экспорта',
+  saveFolderDesc:
+    'Выберите локальную папку для прямой записи экспортов (.glb, .obj, .luasset.json, .luprefab.json, проектов) в десктопном режиме Tauri.',
+  browse: 'Обзор',
+  directSaveLabel: 'Сохранять напрямую в папку (без окна загрузки)',
+  projectWorkspaceTitle: 'Файл проекта (.lubench.json)',
+  saveFullProject: 'Сохранить проект',
+  loadProject: 'Загрузить проект',
+  editorPreferencesTitle: 'Настройки редактора',
+  languageLabel: 'Язык интерфейса',
+  uiThemeLabel: 'Тема оформления',
+  darkStudio: 'Тёмная студия',
+  lightStudio: 'Светлая студия',
+  updaterTitle: 'Автообновление Tauri',
+  updaterChannel: 'Канал релизов: GitHub Releases (.msi / .nsis, .AppImage, .dmg)',
+  checkUpdates: 'Проверить обновления',
+  checkingUpdates: 'Проверка...',
+  viewportNavTitle: 'Вьюпорт и навигация',
+  xrayModeLabel: 'Режим X-Ray (показывать и выделять скрытые вершины/рёбра)',
+  defaultFlySpeedLabel: 'Скорость полёта по умолчанию',
+
+  // Workspace Panels
+  sceneAndTools: 'Сцена и инструменты',
+  inspector: 'Инспектор',
+  hierarchy: 'Иерархия',
+  standardLibrary: 'Стандартная библиотека',
+  lightingStudio: 'Студия освещения',
+  hdriPostFx: 'HDRI и Пост-FX',
+  objectMode: 'Объект',
+  editMode: 'Правка',
+  paintMode: 'Кисть',
+  testRig: 'Тест рига',
+  rigOn: 'Риг ВКЛ',
+  materials: 'Материалы',
+  bloom: 'Bloom',
+  shaderLab: 'Шейдеры',
+  shaderGraph: 'Нодовый граф',
+  glslCodeIde: 'GLSL Код IDE',
+  materialLibrary: 'Библиотека материалов',
+  pbrPreview: 'PBR Превью',
+  rigAndClips: 'Риг и клипы',
+  poseAndMorph: 'Поза и морфинг',
+  play: 'Старт',
+  pause: 'Пауза',
+  skeleton: 'Скелет',
+  voxelWorkbench: 'Воксельная мастерская',
+  greedyMesher: 'Greedy-мешер',
+  pluginsAndScripts: 'Плагины и скрипты',
+  scriptingApi: 'API скриптинга',
+  prefabAndPhysics: 'Префаб и физика (.luprefab)',
+  lodAndOptimizer: 'LOD и оптимизатор',
+  liveLinkTab: 'Live Link (LuminaEngine)',
+  workspaceAndCode: '.lubench Workspace и код',
+};
+
+const DICTIONARIES: Record<StudioLanguage, Record<TranslationKey, string>> = {
+  en: EN,
+  de: DE,
+  ru: RU,
+};
+
+export function translate(lang: StudioLanguage, key: TranslationKey): string {
+  return DICTIONARIES[lang]?.[key] ?? EN[key];
+}
+
+export function detectInitialLanguage(): StudioLanguage {
+  if (typeof window === 'undefined') return 'en';
+  const stored = window.localStorage.getItem('lubench_lang');
+  if (stored === 'en' || stored === 'de' || stored === 'ru') return stored;
+  const nav = (navigator.language || 'en').toLowerCase();
+  if (nav.startsWith('ru')) return 'ru';
+  if (nav.startsWith('de')) return 'de';
+  return 'en';
+}
+

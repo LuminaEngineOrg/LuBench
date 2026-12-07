@@ -53,6 +53,32 @@ function makeTranslationAlongAxis(axisVec: Vec3Tuple, distance: number): THREE.M
   );
 }
 
+export function collectDescendantIds(objects: SceneObject[], rootId: string): string[] {
+  const result: string[] = [];
+  const childrenMap = new Map<string, string[]>();
+  for (const o of objects) {
+    const pid = o.joint && o.joint.type !== 'none' ? o.joint.parentId : null;
+    if (pid && pid !== o.id) {
+      const list = childrenMap.get(pid);
+      if (list) list.push(o.id);
+      else childrenMap.set(pid, [o.id]);
+    }
+  }
+  const visited = new Set<string>([rootId]);
+  const stack = [...(childrenMap.get(rootId) ?? [])];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (visited.has(cur)) continue;
+    visited.add(cur);
+    result.push(cur);
+    const kids = childrenMap.get(cur);
+    if (kids) {
+      for (const k of kids) stack.push(k);
+    }
+  }
+  return result;
+}
+
 export interface EvaluatedRigResult {
   worldMatrices: Map<string, THREE.Matrix4>;
   deltaMatrices: Map<string, THREE.Matrix4>;
@@ -110,9 +136,11 @@ export function evaluateRigTransforms(
     visiting.add(id);
     const j = obj.joint;
 
-    // Resolve parent first so we inherit its delta motion
+    // Resolve parent first so we inherit its delta motion (including parent base transform!)
     let parentDelta = new THREE.Matrix4();
-    if (j && j.type !== 'none' && j.parentId && byId.has(j.parentId) && j.parentId !== id) {
+    const hasValidParent =
+      Boolean(j && j.type !== 'none' && j.parentId && byId.has(j.parentId) && j.parentId !== id);
+    if (hasValidParent && j.parentId) {
       resolve(j.parentId);
       parentDelta = deltaMatrices.get(j.parentId) ?? new THREE.Matrix4();
     }
@@ -162,7 +190,22 @@ export function evaluateRigTransforms(
       // 'weld': localJointDelta stays Identity -> moves 100% rigidly with parentDelta!
     }
 
-    // Total delta = ParentDelta * LocalJointDelta
+    if (!hasValidParent) {
+      // Root object: propagate its world transform + optional root joint to children
+      const rootBase = baseMats.get(id)!;
+      const finalWorld = rootBase.clone().multiply(localJointDelta);
+      deltaMatrices.set(id, finalWorld.clone());
+      worldMatrices.set(id, finalWorld);
+      if (j && j.type !== 'none') {
+        const anchorWorld = new THREE.Vector3(j.anchor.x, j.anchor.y, j.anchor.z).applyMatrix4(rootBase);
+        effectiveAnchors.set(id, anchorWorld);
+      }
+      visiting.delete(id);
+      resolved.add(id);
+      return;
+    }
+
+    // Child object: Total delta = ParentDelta * LocalJointDelta
     const totalDelta = parentDelta.clone().multiply(localJointDelta);
     const finalWorld = totalDelta.clone().multiply(baseMats.get(id)!);
 

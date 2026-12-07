@@ -22,6 +22,7 @@ import {
   readTextFromDisk,
 } from '../utils/tauriBridge';
 import { saveTextFile } from '../utils/exporters';
+import { translate } from '../utils/i18n';
 
 interface DiskProjectInfo {
   path: string;
@@ -31,6 +32,7 @@ interface DiskProjectInfo {
 export const MainMenu: React.FC = () => {
   const {
     theme,
+    language,
     toggleTheme,
     projectName,
     objects,
@@ -134,13 +136,15 @@ export const MainMenu: React.FC = () => {
     0
   );
 
+  const t = (key: Parameters<typeof translate>[1]) => translate(language, key);
+
   return (
     <div className="main-menu-screen">
       <header className="topbar">
         <div className="brand">
           <div className="brand-badge">LB</div>
           <span>LuBench Studio</span>
-          <span className="badge-pill">v0.5.0</span>
+          <span className="badge-pill">v1.0.3</span>
         </div>
 
         <div className="topbar-right">
@@ -157,10 +161,10 @@ export const MainMenu: React.FC = () => {
           </span>
           <button className="btn sm" onClick={toggleTheme}>
             {theme === 'dark' ? <Sun size={13} /> : <Moon size={13} />}
-            {theme === 'dark' ? 'Light' : 'Dark'}
+            {theme === 'dark' ? t('light') : t('dark')}
           </button>
           <button className="btn sm" onClick={() => setSettingsOpen(true)}>
-            <Settings size={13} /> Settings
+            <Settings size={13} /> {t('settings')}
           </button>
         </div>
       </header>
@@ -170,18 +174,18 @@ export const MainMenu: React.FC = () => {
         <section className="menu-hero">
           <div>
             <h1 style={{ margin: 0, fontSize: 24, letterSpacing: '-0.3px' }}>
-              Welcome to LuBench
+              {t('welcomeTitle')}
             </h1>
             <p style={{ margin: '6px 0 0', color: 'var(--text-muted)', fontSize: 13 }}>
-              3D Modeling, PBR Texture Studio, GLSL Shader Lab & Asset Packager for LuminaEngine.
+              {t('welcomeSubtitle')}
             </p>
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
             <button className="btn primary" onClick={() => setShowMainMenu(false)}>
-              <ArrowRight size={14} /> Continue "{projectName}"
+              <ArrowRight size={14} /> {t('continueProject')} "{projectName}"
             </button>
             <button className="btn" onClick={handleSaveCurrentToAll}>
-              <Save size={14} /> Save Current
+              <Save size={14} /> {t('saveCurrent')}
             </button>
           </div>
         </section>
@@ -190,15 +194,15 @@ export const MainMenu: React.FC = () => {
         <section className="menu-actions-grid">
           <div className="menu-action-card">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 14 }}>
-              <Box size={16} /> New Blank Object
+              <Box size={16} /> {t('newBlankTitle')}
             </div>
             <div style={{ color: 'var(--text-muted)', fontSize: 12, flex: 1 }}>
-              Starts a clean empty scene with a single default unstyled 1×1×1 Cube (no texture or shader).
+              {t('newBlankDesc')}
             </div>
             <div style={{ display: 'flex', gap: 6 }}>
               <input
                 type="text"
-                placeholder="Project name (optional)"
+                placeholder={t('projectNamePlaceholder')}
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
                 onKeyDown={(e) => {
@@ -216,25 +220,25 @@ export const MainMenu: React.FC = () => {
                   setNewName('');
                 }}
               >
-                <Plus size={14} /> Create
+                <Plus size={14} /> {t('create')}
               </button>
             </div>
           </div>
 
           <div className="menu-action-card">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 14 }}>
-              <ArrowRight size={16} /> Active Workspace
+              <ArrowRight size={16} /> {t('activeWorkspaceTitle')}
             </div>
             <div style={{ color: 'var(--text-muted)', fontSize: 12, flex: 1 }}>
-              Currently loaded: <strong style={{ color: 'var(--text-main)' }}>{projectName}</strong> (
-              {objects.length} objects, {currentTris} triangles).
+              {t('currentlyLoaded')}: <strong style={{ color: 'var(--text-main)' }}>{projectName}</strong> (
+              {objects.length} / {currentTris} tris).
             </div>
             <div style={{ display: 'flex', gap: 6 }}>
               <button className="btn primary" style={{ flex: 1 }} onClick={() => setShowMainMenu(false)}>
-                Open Workspace
+                {t('openWorkspace')}
               </button>
-              <button className="btn" onClick={handleSaveCurrentToAll} title="Save current scene to Saves">
-                <Save size={13} /> Save
+              <button className="btn" onClick={handleSaveCurrentToAll} title={t('save')}>
+                <Save size={13} /> {t('save')}
               </button>
             </div>
           </div>
@@ -244,7 +248,7 @@ export const MainMenu: React.FC = () => {
               <Car size={16} /> Lumina GT Coupe (Library)
             </div>
             <div style={{ color: 'var(--text-muted)', fontSize: 12, flex: 1 }}>
-              Standard built-in rigged Sports Coupe (43 parts, V8 engine, cabin interior, opening doors/hood/trunk & steering).
+              {t('carLibraryDesc')}
             </div>
             <div style={{ display: 'flex', gap: 6 }}>
               <button
@@ -252,24 +256,24 @@ export const MainMenu: React.FC = () => {
                 style={{ flex: 1 }}
                 onClick={() => spawnBuiltinModel('lumina-gt-coupe', true)}
               >
-                <Car size={13} /> Open Car Project
+                <Car size={13} /> {t('openCarProject')}
               </button>
             </div>
           </div>
 
           <div className="menu-action-card">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 14 }}>
-              <FolderOpen size={16} /> Open .lubench Workspace
+              <FolderOpen size={16} /> {t('openWorkspaceCardTitle')}
             </div>
             <div style={{ color: 'var(--text-muted)', fontSize: 12, flex: 1 }}>
-              Open a structured <code>.lubench</code> project folder with rolling backups or load a standalone <code>.lubench.json</code> file.
+              {t('openWorkspaceCardDesc')}
             </div>
             <div style={{ display: 'flex', gap: 6 }}>
               <button className="btn primary" style={{ flex: 1 }} onClick={handleOpenWorkspaceDir}>
-                <FolderOpen size={13} /> Open Folder
+                <FolderOpen size={13} /> {t('openFolder')}
               </button>
-              <button className="btn" onClick={() => fileInputRef.current?.click()} title="Import .lubench.json file">
-                <Upload size={13} /> File
+              <button className="btn" onClick={() => fileInputRef.current?.click()} title="Import .lubench.json">
+                <Upload size={13} /> {t('file')}
               </button>
               <button className="btn" onClick={() => setSettingsOpen(true)}>
                 <Settings size={13} />

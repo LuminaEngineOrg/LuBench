@@ -38,11 +38,13 @@ import { ResizableLayout } from '../../components/ResizableLayout';
 import { ShaderGraphPanel } from './ShaderGraphPanel';
 import { GlslCodeEditor } from './GlslCodeEditor';
 import { MaterialAssetBrowser } from '../../components/MaterialAssetBrowser';
+import { translate } from '../../utils/i18n';
 
 type ShaderSubTab = 'graph' | 'code' | 'library';
 
 export const ShaderWorkspace: React.FC = () => {
   const {
+    language,
     shaders,
     textures,
     activeShaderId,
@@ -84,6 +86,7 @@ export const ShaderWorkspace: React.FC = () => {
     setBloomThreshold,
   } = useStudioStore();
 
+  const t = (key: Parameters<typeof translate>[1]) => translate(language, key);
   const active = shaders.find((s) => s.id === activeShaderId) ?? shaders[0];
   const [subTab, setSubTab] = useState<ShaderSubTab>(() =>
     active?.graph ? 'graph' : 'code'
@@ -599,13 +602,13 @@ export const ShaderWorkspace: React.FC = () => {
           className={`subtab-btn ${subTab === 'graph' ? 'active' : ''}`}
           onClick={() => setSubTab('graph')}
         >
-          <GitBranch size={13} /> Shader Graph
+          <GitBranch size={13} /> {t('shaderGraph')}
         </button>
         <button
           className={`subtab-btn ${subTab === 'code' ? 'active' : ''}`}
           onClick={() => setSubTab('code')}
         >
-          <Code2 size={13} /> GLSL Code IDE
+          <Code2 size={13} /> {t('glslCodeIde')}
           {!compileReport.ok && (
             <span
               style={{
@@ -625,7 +628,7 @@ export const ShaderWorkspace: React.FC = () => {
           className={`subtab-btn ${subTab === 'library' ? 'active' : ''}`}
           onClick={() => setSubTab('library')}
         >
-          <Layers size={13} /> Material & Shader Library
+          <Layers size={13} /> {t('materialLibrary')}
         </button>
       </div>
 
@@ -857,7 +860,7 @@ export const ShaderWorkspace: React.FC = () => {
 
   return (
     <ResizableLayout
-      leftTitle="Shader Lab"
+      leftTitle={t('shaderLab')}
       leftHeaderExtra={
         <button
           className="btn sm primary"
@@ -871,7 +874,7 @@ export const ShaderWorkspace: React.FC = () => {
       }
       leftContent={leftContent}
       centerContent={centerContent}
-      rightTitle="PBR Preview"
+      rightTitle={t('pbrPreview')}
       rightHeaderExtra={
         <select
           style={{ width: 92, padding: '2px 5px', fontSize: 11 }}
